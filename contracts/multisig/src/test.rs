@@ -1,10 +1,21 @@
 #![cfg(test)]
 extern crate std;
 
-use crate::{validate_multisig_threshold, MultiSigContract, MultiSigContractClient, SignerWeight};
+use crate::{
+    quorum, validate_multisig_threshold, BatchApproval, BatchCall, GovernanceChange,
+    MultiSigContract, MultiSigContractClient, QuorumStatus, SignerWeight,
+};
+use astroid_interfaces::ProposalState;
+use astroid_shared::constants::{
+    GOVERNANCE_GRACE_PERIOD, MAX_BATCH_CALLS, MAX_SIGNERS, MAX_TIMELOCK_DELAY, MIN_TIMELOCK_DELAY,
+    THRESHOLD_CHANGE_DELAY_LEDGERS,
+};
 use astroid_shared::errors::Error;
-use soroban_sdk::testutils::{Address as _, AuthorizedFunction};
-use soroban_sdk::{vec, Address, Env, Vec};
+use soroban_sdk::testutils::{Address as _, AuthorizedFunction, Events, Ledger};
+use soroban_sdk::{
+    contract, contractimpl, contracttype, symbol_short, vec, Address, Bytes, Env, IntoVal, Symbol,
+    TryFromVal, Val, Vec,
+};
 
 /// Minimal stateful contract used as a batch sub-call target: it stores values
 /// keyed by id and exposes a couple of always-failing functions to exercise the
@@ -3031,9 +3042,8 @@ fn quorum_shortfall_has_a_dedicated_error_code() {
 
 #[test]
 fn signer_changes_emit_canonical_topics() {
-    use astroid_interfaces::ProposalState;
     use astroid_shared::events::topic;
-    use soroban_sdk::testutils::{Address as _, AuthorizedFunction, Events, Ledger};
+    use soroban_sdk::testutils::Events;
     use soroban_sdk::TryFromVal;
     let h = setup(&[1, 1], 1);
     let newcomer = Address::generate(&h.env);
@@ -3111,7 +3121,7 @@ fn test_validate_multisig_threshold_revoked_signer() {
 
     let approvals = vec![&env, s_revoked];
     let res = validate_multisig_threshold(&env, &signers, &approvals, 5);
-    assert_eq!(res, Err(Error::SignerNotFound));
+    assert_eq!(res, Err(Error::NotASigner));
 }
 
 #[test]
