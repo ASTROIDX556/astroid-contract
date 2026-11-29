@@ -1,0 +1,20 @@
+# Astroid Contract — Code Owners
+* @ASTROIDX556
+
+# Security-sensitive paths need the owner's review (enable "Require review from
+# Code Owners" in the main branch protection rule for this to be enforced).
+/.github/            @Cjay-Cyber-2
+/scripts/security/   @Cjay-Cyber-2
+/AGENTS.md           @Cjay-Cyber-2
+/CLAUDE.md           @Cjay-Cyber-2
+/.gitignore          @Cjay-Cyber-2
+/Cargo.toml          @Cjay-Cyber-2
+/Cargo.lock          @Cjay-Cyber-2
+**/Cargo.toml        @Cjay-Cyber-2
+**/build.rs          @Cjay-Cyber-2
+/.cargo/             @Cjay-Cyber-2
+/rust-toolchain*     @Cjay-Cyber-2
+/rustfmt.toml        @Cjay-Cyber-2
+/clippy.toml         @Cjay-Cyber-2
+/package.json        @Cjay-Cyber-2
+/package-lock.json   @Cjay-Cyber-2
