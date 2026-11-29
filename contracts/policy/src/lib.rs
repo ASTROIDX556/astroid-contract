@@ -170,6 +170,11 @@ const MAX_SPEND_ENTRIES: u32 = 10;
 /// register an unbounded amount of work for every transfer check.
 const MAX_POLICY_RULES: u32 = 16;
 
+/// Maximum number of recipients accepted by one whitelist batch call (Issue
+/// #448). Bounds both the validation loop and the number of storage writes a
+/// single invocation can perform.
+pub const MAX_WHITELIST_BATCH: u32 = MAX_SPEND_ENTRIES;
+
 /// A transaction payload submitted for policy evaluation.
 ///
 /// This struct carries the essential fields of a proposed transfer so the
@@ -307,6 +312,24 @@ fn validate_rule_tree(tree: &RuleTree) -> Result<(), Error> {
         };
         if bad_children {
             return Err(Error::InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+/// Validate a batch of whitelist recipients: non-empty, within
+/// [`MAX_WHITELIST_BATCH`], and free of duplicates.
+fn validate_whitelist_batch(recipients: &Vec<Address>) -> Result<(), Error> {
+    let len = recipients.len();
+    if len == 0 || len > MAX_WHITELIST_BATCH {
+        return Err(Error::InvalidInput);
+    }
+    for i in 0..len {
+        let current = recipients.get(i).ok_or(Error::InvalidInput)?;
+        for j in (i + 1)..len {
+            if recipients.get(j).ok_or(Error::InvalidInput)? == current {
+                return Err(Error::AlreadyExists);
+            }
         }
     }
     Ok(())
@@ -1488,6 +1511,53 @@ impl PolicyContract {
             symbol_short!("wl_mode"),
             (policy_id, enabled),
         );
+        Ok(())
+    }
+
+    /// Add a batch of recipients to the policy's whitelist (owner only).
+    ///
+    /// The batch must be non-empty, within [`MAX_WHITELIST_BATCH`] and free of
+    /// duplicate entries, and every existing member is rejected with
+    /// [`Error::AlreadyExists`]. A refusal leaves storage untouched. Caller
+    /// must be the policy owner and must have signed.
+    pub fn add_recipients_to_whitelist(
+        env: Env,
+        caller: Address,
+        policy_id: String,
+        recipients: Vec<Address>,
+    ) -> Result<(), Error> {
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        validate_whitelist_batch(&recipients)?;
+
+        for recipient in recipients.iter() {
+            if env.storage().persistent().has(&DataKey::RecipientWhitelist(
+                policy_id.clone(),
+                recipient.clone(),
+            )) {
+                return Err(Error::AlreadyExists);
+            }
+        }
+
+        let index_key = DataKey::RecipientWhitelistIndex(policy_id.clone());
+        let mut index: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&index_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        for recipient in recipients.iter() {
+            env.storage().persistent().set(
+                &DataKey::RecipientWhitelist(policy_id.clone(), recipient.clone()),
+                &true,
+            );
+            index.push_back(recipient.clone());
+            events::emit(
+                &env,
+                events::topic::POLICY,
+                symbol_short!("wl_add"),
+                (policy_id.clone(), recipient),
+            );
+        }
+        env.storage().persistent().set(&index_key, &index);
         Ok(())
     }
 
