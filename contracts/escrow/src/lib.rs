@@ -483,7 +483,7 @@ impl EscrowContract {
         };
         store_escrow(&env, id, &escrow);
 
-        events::escrow_created(&env, id, &sender, &recipient, &arbiter);
+        events::escrow_created_v2(&env, id, &sender, &recipient, &assets, deadline);
         events::escrow_funded(&env, id, &sender, funded_amount);
         Ok(id)
     }

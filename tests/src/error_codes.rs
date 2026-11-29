@@ -38,7 +38,7 @@ const ALL_CODES: [u32; 75] = [
     50, 51, 52, 53, 54, 55, 56, // wallet
     61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 90, 91, 92, 93, 94, // multisig / approvals
     71, 72, 73, 74, 75, 76, 78, 79, // proposal
-    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, // escrow + treasury
+    80, 81, 82, 86, 87, 83, 84, 85, 88, 89, // escrow + treasury
     95, 96, // escrow continuation + budget rollover
 ];
 
