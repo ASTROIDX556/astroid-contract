@@ -422,7 +422,7 @@ impl Error {
     /// Every variant the protocol can report, in the order the enum declares
     /// them. The audit walks this list, so a variant added to (or removed from)
     /// the enum without a matching entry fails `error_code_table_is_frozen`.
-    pub const ALL: [Error; 75] = [
+    pub const ALL: [Error; 77] = [
         // --- Generic / lifecycle (1-6) ---
         Error::NotFound,
         Error::AlreadyExists,
@@ -443,7 +443,7 @@ impl Error {
         Error::VelocityLimitExceeded,
         Error::PolicyConstraintUnmet,
         Error::PolicyMaxAmountExceeded,
-        // --- Registry (30-39) ---
+        // --- Registry (30-38) ---
         Error::RegistryFrozen,
         Error::ModuleDeprecated,
         Error::CircularUpgrade,
@@ -451,6 +451,8 @@ impl Error {
         Error::VersionNotMonotonic,
         Error::InvalidUpgradePath,
         Error::VersionAlreadyExists,
+        Error::InvalidAddress,
+        Error::ModuleAlreadyRegistered,
         // --- Budget (40-47) ---
         Error::BudgetExceeded,
         Error::BudgetFrozen,
@@ -462,7 +464,7 @@ impl Error {
         // --- Budget continued (48-49) ---
         Error::BudgetOverflow,
         Error::BudgetLimitExceeded,
-        // --- Wallet (50-55) ---
+        // --- Wallet (50-56) ---
         Error::WalletFrozen,
         Error::WalletArchived,
         Error::WalletPaused,
@@ -495,19 +497,18 @@ impl Error {
         Error::ProposalDefeated,
         Error::PrerequisiteNotMet,
         Error::CircularDependencyDetected,
-        // --- Escrow (80-82, 86-87) ---
+        // --- Escrow + Treasury (80-89, in ascending code order) ---
         Error::EscrowExpired,
         Error::TimeLockActive,
         Error::GraceActive,
-        Error::EscrowNotExpired,
-        Error::EscrowAlreadySettled,
-        // --- Treasury (83-85, 88-89) ---
         Error::AllowanceExceeded,
         Error::AllowanceExpired,
         Error::TreasuryPaused,
+        Error::EscrowNotExpired,
+        Error::EscrowAlreadySettled,
         Error::AllocationLimitExceeded,
         Error::EmergencySweepUnauthorized,
-        // --- Escrow continuation (95-99) ---
+        // --- Escrow continuation (95) ---
         Error::UnauthorizedCancellation,
         // --- Budget rollover (96) ---
         Error::BudgetRolloverExceeded,
