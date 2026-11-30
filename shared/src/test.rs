@@ -1332,7 +1332,7 @@ const RETIRED_CODES: [u32; 0] = [];
 /// audit record: it is deliberately *not* derived from the enum, because a
 /// table derived from the thing it is meant to police cannot detect a
 /// renumbering.
-const EXPECTED_CODES: [(Error, u32); 77] = [
+const EXPECTED_CODES: [(Error, u32); 79] = [
     // --- Generic / lifecycle (1-6) ---
     (Error::NotFound, 1),
     (Error::AlreadyExists, 2),
@@ -1363,6 +1363,8 @@ const EXPECTED_CODES: [(Error, u32); 77] = [
     (Error::VersionNotMonotonic, 34),
     (Error::InvalidUpgradePath, 35),
     (Error::VersionAlreadyExists, 36),
+    (Error::InvalidAddress, 37),
+    (Error::ModuleAlreadyRegistered, 38),
     // --- Budget (40-47) ---
     (Error::BudgetExceeded, 40),
     (Error::BudgetFrozen, 41),
@@ -1628,7 +1630,7 @@ fn error_domains_do_not_overlap() {
         .filter(|e| (20..30).contains(&e.code()))
         .count();
 
-    assert_eq!(registry, 7, "registry band 30-39");
+    assert_eq!(registry, 9, "registry band 30-39");
     assert_eq!(budget, 9, "budget band 40-49");
     assert_eq!(wallet, 7, "wallet band 50-56");
     assert_eq!(multisig, 15, "multisig bands 61-70 and 90-94");
