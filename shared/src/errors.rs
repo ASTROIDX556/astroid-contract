@@ -179,6 +179,10 @@ pub enum Error {
     /// kind, so the repeat is refused instead of publishing a second alias for
     /// the same bytecode (Issue #500).
     VersionAlreadyExists = 36,
+    /// INVALID_ADDRESS: a provided address is a zero address or invalid.
+    InvalidAddress = 37,
+    /// MODULE_ALREADY_REGISTERED: a module identifier is already registered in the registry.
+    ModuleAlreadyRegistered = 38,
 
     // --- Budget (40-49) ---
     /// The spend would breach the budget: the per-asset limit for this token,
@@ -419,7 +423,7 @@ impl Error {
     /// Every variant the protocol can report, in the order the enum declares
     /// them. The audit walks this list, so a variant added to (or removed from)
     /// the enum without a matching entry fails `error_code_table_is_frozen`.
-    pub const ALL: [Error; 77] = [
+    pub const ALL: [Error; 79] = [
         // --- Generic / lifecycle (1-6) ---
         Error::NotFound,
         Error::AlreadyExists,
@@ -442,7 +446,7 @@ impl Error {
         Error::VelocityLimitExceeded,
         Error::PolicyConstraintUnmet,
         Error::PolicyMaxAmountExceeded,
-        // --- Registry (30-39) ---
+        // --- Registry (30-38) ---
         Error::RegistryFrozen,
         Error::ModuleDeprecated,
         Error::CircularUpgrade,
@@ -450,6 +454,8 @@ impl Error {
         Error::VersionNotMonotonic,
         Error::InvalidUpgradePath,
         Error::VersionAlreadyExists,
+        Error::InvalidAddress,
+        Error::ModuleAlreadyRegistered,
         // --- Budget (40-47) ---
         Error::BudgetExceeded,
         Error::BudgetFrozen,
@@ -461,7 +467,7 @@ impl Error {
         // --- Budget continued (48-49) ---
         Error::BudgetOverflow,
         Error::BudgetLimitExceeded,
-        // --- Wallet (50-55) ---
+        // --- Wallet (50-56) ---
         Error::WalletFrozen,
         Error::WalletArchived,
         Error::WalletPaused,
@@ -494,21 +500,18 @@ impl Error {
         Error::ProposalDefeated,
         Error::PrerequisiteNotMet,
         Error::CircularDependencyDetected,
-        // --- Escrow (80-82) ---
+        // --- Escrow + Treasury (80-89, in ascending code order) ---
         Error::EscrowExpired,
         Error::TimeLockActive,
         Error::GraceActive,
-        // --- Treasury (83-85) ---
         Error::AllowanceExceeded,
         Error::AllowanceExpired,
         Error::TreasuryPaused,
-        // --- Escrow continued (86-87) ---
         Error::EscrowNotExpired,
         Error::EscrowAlreadySettled,
-        // --- Treasury continued (88-89) ---
         Error::AllocationLimitExceeded,
         Error::EmergencySweepUnauthorized,
-        // --- Escrow continuation (95-99) ---
+        // --- Escrow continuation (95) ---
         Error::UnauthorizedCancellation,
         // --- Budget rollover (96) ---
         Error::BudgetRolloverExceeded,
@@ -571,6 +574,8 @@ impl Error {
             Error::VersionNotMonotonic => "VERSION_NOT_MONOTONIC",
             Error::InvalidUpgradePath => "INVALID_UPGRADE_PATH",
             Error::VersionAlreadyExists => "VERSION_ALREADY_EXISTS",
+            Error::InvalidAddress => "INVALID_ADDRESS",
+            Error::ModuleAlreadyRegistered => "MODULE_ALREADY_REGISTERED",
             // --- Budget (40-47) ---
             Error::BudgetExceeded => "BUDGET_EXCEEDED",
             Error::BudgetFrozen => "BUDGET_FROZEN",

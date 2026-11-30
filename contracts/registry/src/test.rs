@@ -331,7 +331,7 @@ fn registered_version_cannot_be_repointed() {
     // version, so a consumer pinned to v1 keeps getting v1.
     assert_eq!(
         client.try_register_version(&admin, &ModuleKind::Wallet, &1, &hijack, &h2),
-        Err(Ok(Error::AlreadyExists))
+        Err(Ok(Error::ModuleAlreadyRegistered))
     );
     assert_eq!(client.get_version(&ModuleKind::Wallet, &1), original);
     assert_eq!(client.get_version_wasm(&ModuleKind::Wallet, &1), h1);
@@ -624,6 +624,7 @@ fn re_registered_module_clears_deprecation() {
 
     // Re-pointing the module at a new implementation clears the flag so the
     // freshly registered address is routable immediately.
+    client.remove_module(&owner, &org, &ModuleKind::Wallet);
     client.register_module(&owner, &org, &ModuleKind::Wallet, &v2);
     assert!(!client.is_module_deprecated(&org, &ModuleKind::Wallet));
     assert_eq!(client.lookup(&org, &ModuleKind::Wallet), v2);
@@ -792,6 +793,7 @@ fn module_upgrader_may_repoint_any_module() {
     client.register_module(&owner, &org, &ModuleKind::Wallet, &v1);
     client.grant_role(&owner, &org, &delegate, &RegistryRole::ModuleUpgrader);
 
+    client.remove_module(&delegate, &org, &ModuleKind::Wallet);
     client.register_module(&delegate, &org, &ModuleKind::Wallet, &v2);
     assert_eq!(client.lookup(&org, &ModuleKind::Wallet), v2);
     client.register_module(&delegate, &org, &ModuleKind::Policy, &v2);
@@ -2196,7 +2198,7 @@ fn a_legacy_entry_still_blocks_re_registration_of_its_pair() {
     // with different code.
     assert_eq!(
         client.try_register_version(&admin, &ModuleKind::Wallet, &1, &addr, &h),
-        Err(Ok(Error::AlreadyExists))
+        Err(Ok(Error::ModuleAlreadyRegistered))
     );
     // A different pair is still free.
     client.register_version(&admin, &ModuleKind::Wallet, &2, &addr, &h);
@@ -2634,18 +2636,16 @@ fn env_as_contract<F: FnOnce(&Env)>(h: &PathHarness, f: F) {
 #[test]
 fn a_target_that_is_not_a_contract_is_refused() {
     let h = setup_path();
-    // An account address: a version may name one, but routing a module to it
-    // would leave the module permanently uncallable.
+    // An account address is rejected at registration time — a version record
+    // naming an account would leave the module permanently uncallable.
     let account = account_address(&h.env);
     let h5 = approved_hash(&h.env, &h.client, &h.admin, ModuleKind::Wallet, 5);
-    h.client
-        .register_version(&h.admin, &ModuleKind::Wallet, &5, &account, &h5);
-
     assert_eq!(
         h.client
-            .try_upgrade_module(&h.owner, &h.org, &ModuleKind::Wallet, &5),
-        Err(Ok(Error::InvalidUpgradeAddress))
+            .try_register_version(&h.admin, &ModuleKind::Wallet, &5, &account, &h5),
+        Err(Ok(Error::InvalidAddress))
     );
+    // No version 5 record was created, so the module state is unchanged.
     assert_eq!(pointed_at(&h), h.v1);
     assert_eq!(pin(&h), 0);
 }
@@ -3019,6 +3019,8 @@ fn re_registering_by_address_starts_a_new_upgrade_path() {
     // path: the pin described code this module no longer runs, and keeping it
     // would make the module refuse versions it never actually left behind.
     let fresh = impl_address(&h.env);
+    h.client
+        .remove_module(&h.owner, &h.org, &ModuleKind::Wallet);
     h.client
         .register_module(&h.owner, &h.org, &ModuleKind::Wallet, &fresh);
     assert_eq!(pointed_at(&h), fresh);
@@ -4253,6 +4255,7 @@ fn wallet_upgrade_hook_admin_auth_and_interface_validation() {
     // Admin removes hook, now registration is unblocked
     client.remove_wallet_upgrade_hook(&admin);
     assert_eq!(client.get_wallet_upgrade_hook(), None);
+    client.remove_module(&owner, &org, &ModuleKind::Wallet);
     client.register_module(&owner, &org, &ModuleKind::Wallet, &invalid_wallet);
     assert_eq!(client.lookup(&org, &ModuleKind::Wallet), invalid_wallet);
 }
