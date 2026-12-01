@@ -70,7 +70,6 @@ fn setup() -> Harness<'static> {
     let wallet_id = env.register_contract(None, WalletContract);
     let wallet = WalletContractClient::new(&env, &wallet_id);
     wallet.initialize(&admin);
-    registry.register_module(&admin, &org.clone(), &ModuleKind::Wallet, &wallet_id);
 
     // The org's escrow: registered conditional custody.
     let escrow_id = env.register_contract(None, EscrowContract);

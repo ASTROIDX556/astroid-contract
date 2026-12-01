@@ -49,6 +49,15 @@ use soroban_sdk::{
     contracttype, symbol_short, Address, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
 };
 
+pub fn escrow_funded(env: &Env, escrow_id: u64, sender: &Address, amount: i128) {
+    emit_for(
+        env,
+        topic::ESCROW,
+        symbol_short!("funded"),
+        escrow_id,
+        (sender.clone(), amount),
+    );
+}
 /// Canonical topic categories (Issue #493).
 ///
 /// The first topic of every tuple-topic event is one of these symbols. They
@@ -914,8 +923,88 @@ pub const ESCROW_FUNDS_REFUNDED: Symbol = symbol_short!("fund_ref");
 ///
 /// Published on every path that pays an escrow's held funds out to its
 /// recipient (arbiter release and signature-override release).
+pub fn escrow_created(
+    env: &Env,
+    escrow_id: u64,
+    sender: &Address,
+    recipient: &Address,
+    arbiter: &Address,
+) {
+    emit_for(
+        env,
+        topic::ESCROW,
+        symbol_short!("created"),
+        escrow_id,
+        (sender.clone(), recipient.clone(), arbiter.clone()),
+    );
+}
+
+pub fn escrow_created_v2(
+    env: &Env,
+    escrow_id: u64,
+    sender: &Address,
+    recipient: &Address,
+    assets: &Vec<AssetAmount>,
+    deadline: u64,
+) {
+    emit_for(
+        env,
+        topic::ESCROW,
+        symbol_short!("created"),
+        escrow_id,
+        (sender.clone(), recipient.clone(), assets.clone(), deadline),
+    );
+    publish(
+        env,
+        ContractEvent::EscrowCreated {
+            escrow_id,
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            assets: assets.clone(),
+            deadline,
+        },
+    );
+}
+
+pub fn escrow_released(env: &Env, escrow_id: u64, recipient: &Address, assets: &Vec<AssetAmount>) {
+    emit_for(
+        env,
+        topic::ESCROW,
+        symbol_short!("released"),
+        escrow_id,
+        (recipient.clone(), assets.clone()),
+    );
+    publish(
+        env,
+        ContractEvent::EscrowReleased {
+            escrow_id,
+            recipient: recipient.clone(),
+            assets: assets.clone(),
+        },
+    );
+}
+
+pub fn escrow_refunded(env: &Env, escrow_id: u64, sender: &Address, assets: &Vec<AssetAmount>) {
+    emit_for(
+        env,
+        topic::ESCROW,
+        symbol_short!("refunded"),
+        escrow_id,
+        (sender.clone(), assets.clone()),
+    );
+    publish(
+        env,
+        ContractEvent::EscrowRefunded {
+            escrow_id,
+            sender: sender.clone(),
+            assets: assets.clone(),
+        },
+    );
+}
+
 pub fn escrow_funds_released(env: &Env, escrow_id: u64, recipient: &Address, amount: i128) {
     publish_escrow_settlement(env, ESCROW_FUNDS_RELEASED, escrow_id, recipient, amount);
+    emit_release(env, escrow_id, recipient, amount);
 }
 
 /// `EscrowFundsRefunded` — topic `("escrow", "fund_ref", escrow_id)`, data
@@ -926,6 +1015,7 @@ pub fn escrow_funds_released(env: &Env, escrow_id: u64, recipient: &Address, amo
 /// reclaim).
 pub fn escrow_funds_refunded(env: &Env, escrow_id: u64, recipient: &Address, amount: i128) {
     publish_escrow_settlement(env, ESCROW_FUNDS_REFUNDED, escrow_id, recipient, amount);
+    emit_refund(env, escrow_id, recipient, amount);
 }
 
 /// `EscrowExpired` — topic `("EscrowExpired",)`, data [`EscrowExpiration`].
@@ -964,6 +1054,110 @@ fn publish_escrow_settlement(
             recipient: recipient.clone(),
             amount,
             timestamp: env.ledger().timestamp(),
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Standardized event schemas across treasury and escrow (Issue #457)
+// ---------------------------------------------------------------------------
+
+/// Standardized deposit event payload (Issue #457).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StandardDepositEvent {
+    pub from: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub balance: i128,
+    pub timestamp: u64,
+}
+
+/// Standardized withdrawal event payload (Issue #457).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StandardWithdrawEvent {
+    pub to: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub balance: i128,
+    pub timestamp: u64,
+}
+
+/// Standardized release event payload (Issue #457).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StandardReleaseEvent {
+    pub id: u64,
+    pub recipient: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Standardized refund event payload (Issue #457).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StandardRefundEvent {
+    pub id: u64,
+    pub recipient: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Standardized deposit event emission (Issue #457).
+pub fn emit_deposit(env: &Env, from: &Address, asset: &Address, amount: i128, balance: i128) {
+    let timestamp = env.ledger().timestamp();
+    env.events().publish(
+        (symbol_short!("deposit"),),
+        StandardDepositEvent {
+            from: from.clone(),
+            asset: asset.clone(),
+            amount,
+            balance,
+            timestamp,
+        },
+    );
+}
+
+/// Standardized withdrawal event emission (Issue #457).
+pub fn emit_withdraw(env: &Env, to: &Address, asset: &Address, amount: i128, balance: i128) {
+    let timestamp = env.ledger().timestamp();
+    env.events().publish(
+        (symbol_short!("withdraw"),),
+        StandardWithdrawEvent {
+            to: to.clone(),
+            asset: asset.clone(),
+            amount,
+            balance,
+            timestamp,
+        },
+    );
+}
+
+/// Standardized release event emission (Issue #457).
+pub fn emit_release(env: &Env, id: u64, recipient: &Address, amount: i128) {
+    let timestamp = env.ledger().timestamp();
+    env.events().publish(
+        (symbol_short!("release"),),
+        StandardReleaseEvent {
+            id,
+            recipient: recipient.clone(),
+            amount,
+            timestamp,
+        },
+    );
+}
+
+/// Standardized refund event emission (Issue #457).
+pub fn emit_refund(env: &Env, id: u64, recipient: &Address, amount: i128) {
+    let timestamp = env.ledger().timestamp();
+    env.events().publish(
+        (symbol_short!("refund"),),
+        StandardRefundEvent {
+            id,
+            recipient: recipient.clone(),
+            amount,
+            timestamp,
         },
     );
 }
@@ -1472,6 +1666,41 @@ pub fn treasury_emergency_sweep(
             amount,
             env.ledger().timestamp(),
         ),
+    );
+}
+
+/// `BalanceSnapshotCreated` — topic `("treasury", "snap_new")`, data `(id, created_at)`.
+pub fn treasury_balance_snapshot_created(env: &Env, id: u64, created_at: u64) {
+    env.events().publish(
+        (symbol_short!("treasury"), symbol_short!("snap_new")),
+        (id, created_at),
+    );
+}
+
+/// `BalanceSnapshotVerified` — topic `("treasury", "snap_ok")`, data `(id, all_valid)`.
+pub fn treasury_balance_snapshot_verified(env: &Env, id: u64, all_valid: bool) {
+    env.events().publish(
+        (symbol_short!("treasury"), symbol_short!("snap_ok")),
+        (id, all_valid),
+    );
+}
+
+/// `ReconciliationDiscrepancy` — topic `("treasury", "discrepancy", asset)`, data `(id, balance, recorded, liability)`.
+pub fn treasury_reconciliation_discrepancy(
+    env: &Env,
+    id: u64,
+    asset: &Address,
+    balance: i128,
+    recorded: i128,
+    liability: i128,
+) {
+    env.events().publish(
+        (
+            symbol_short!("treasury"),
+            symbol_short!("snap_diff"),
+            asset.clone(),
+        ),
+        (id, balance, recorded, liability),
     );
 }
 

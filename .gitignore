@@ -3,3 +3,13 @@
 *.rs.bk
 .cargo/
 **/test_snapshots/
+
+# Secrets and editor/auto-run configs must never be committed
+# (enforced by scripts/security/scan-malware.mjs).
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.devcontainer/
+node_modules/

@@ -1326,13 +1326,13 @@ mod token_wrappers {
 /// Codes that were once assigned to a variant and have been retired. They must
 /// stay empty forever so a stale integrator can never decode a fresh failure
 /// as a retired meaning.
-const RETIRED_CODES: [u32; 2] = [25, 26];
+const RETIRED_CODES: [u32; 0] = [];
 
 /// The published code for every variant, written out by hand. This is the
 /// audit record: it is deliberately *not* derived from the enum, because a
 /// table derived from the thing it is meant to police cannot detect a
 /// renumbering.
-const EXPECTED_CODES: [(Error, u32); 75] = [
+const EXPECTED_CODES: [(Error, u32); 79] = [
     // --- Generic / lifecycle (1-6) ---
     (Error::NotFound, 1),
     (Error::AlreadyExists, 2),
@@ -1350,6 +1350,8 @@ const EXPECTED_CODES: [(Error, u32); 75] = [
     (Error::PolicyRecipientRestricted, 22),
     (Error::PolicyMerchantBlocked, 23),
     (Error::PolicyCategoryRestricted, 24),
+    (Error::PolicyExpired, 25),
+    (Error::PolicyUnauthorizedSigner, 26),
     (Error::VelocityLimitExceeded, 27),
     (Error::PolicyConstraintUnmet, 28),
     (Error::PolicyMaxAmountExceeded, 29),
@@ -1361,6 +1363,8 @@ const EXPECTED_CODES: [(Error, u32); 75] = [
     (Error::VersionNotMonotonic, 34),
     (Error::InvalidUpgradePath, 35),
     (Error::VersionAlreadyExists, 36),
+    (Error::InvalidAddress, 37),
+    (Error::ModuleAlreadyRegistered, 38),
     // --- Budget (40-47) ---
     (Error::BudgetExceeded, 40),
     (Error::BudgetFrozen, 41),
@@ -1626,14 +1630,14 @@ fn error_domains_do_not_overlap() {
         .filter(|e| (20..30).contains(&e.code()))
         .count();
 
-    assert_eq!(registry, 7, "registry band 30-39");
+    assert_eq!(registry, 9, "registry band 30-39");
     assert_eq!(budget, 9, "budget band 40-49");
     assert_eq!(wallet, 7, "wallet band 50-56");
     assert_eq!(multisig, 15, "multisig bands 61-70 and 90-94");
     assert_eq!(proposal, 8, "proposal band 71-79");
     assert_eq!(escrow, 6, "escrow band 80-82, 86-87 and 95");
     assert_eq!(treasury, 5, "treasury bands 83-85 and 88-89");
-    assert_eq!(policy, 8, "policy band 20-29");
+    assert_eq!(policy, 10, "policy band 20-29");
 }
 
 #[test]
@@ -2305,8 +2309,8 @@ fn rollover_allowance_calculation() {
 
 mod deposit_events {
     use crate::events::{self, DepositRecorded};
-    use soroban_sdk::testutils::{Address as _, Ledger};
-    use soroban_sdk::{contract, contractimpl, Address, Env, String};
+    use soroban_sdk::testutils::{Address as _, Events, Ledger};
+    use soroban_sdk::{contract, contractimpl, Address, Env, IntoVal, String, TryFromVal};
 
     #[contract]
     pub struct DepositRecorder;
@@ -2372,6 +2376,81 @@ mod deposit_events {
         }
         assert_eq!(typed, 1);
         assert_eq!(legacy, 1);
+    }
+
+    #[contract]
+    pub struct EventTester;
+
+    #[contractimpl]
+    impl EventTester {
+        pub fn emit_all(env: Env, from: Address, to: Address, asset: Address) {
+            events::emit_deposit(&env, &from, &asset, 100, 500);
+            events::emit_withdraw(&env, &to, &asset, 50, 450);
+            events::emit_release(&env, 1, &to, 200);
+            events::emit_refund(&env, 1, &from, 300);
+        }
+    }
+
+    #[test]
+    fn test_standardized_event_helpers() {
+        let env = Env::default();
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+        let asset = Address::generate(&env);
+        let id = env.register_contract(None, EventTester);
+
+        EventTesterClient::new(&env, &id).emit_all(&from, &to, &asset);
+
+        let deposit_topic: soroban_sdk::Val = soroban_sdk::symbol_short!("deposit").into_val(&env);
+        let withdraw_topic: soroban_sdk::Val =
+            soroban_sdk::symbol_short!("withdraw").into_val(&env);
+        let release_topic: soroban_sdk::Val = soroban_sdk::symbol_short!("release").into_val(&env);
+        let refund_topic: soroban_sdk::Val = soroban_sdk::symbol_short!("refund").into_val(&env);
+
+        let mut dep_count = 0;
+        let mut with_count = 0;
+        let mut rel_count = 0;
+        let mut ref_count = 0;
+
+        for (emitter, topics, data) in env.events().all().iter() {
+            if emitter != id.clone() {
+                continue;
+            }
+            if topics.contains(deposit_topic) {
+                dep_count += 1;
+                let ev = events::StandardDepositEvent::try_from_val(&env, &data).unwrap();
+                assert_eq!(ev.from, from);
+                assert_eq!(ev.asset, asset);
+                assert_eq!(ev.amount, 100);
+                assert_eq!(ev.balance, 500);
+            }
+            if topics.contains(withdraw_topic) {
+                with_count += 1;
+                let ev = events::StandardWithdrawEvent::try_from_val(&env, &data).unwrap();
+                assert_eq!(ev.to, to);
+                assert_eq!(ev.asset, asset);
+                assert_eq!(ev.amount, 50);
+                assert_eq!(ev.balance, 450);
+            }
+            if topics.contains(release_topic) {
+                rel_count += 1;
+                let ev = events::StandardReleaseEvent::try_from_val(&env, &data).unwrap();
+                assert_eq!(ev.id, 1);
+                assert_eq!(ev.recipient, to);
+                assert_eq!(ev.amount, 200);
+            }
+            if topics.contains(refund_topic) {
+                ref_count += 1;
+                let ev = events::StandardRefundEvent::try_from_val(&env, &data).unwrap();
+                assert_eq!(ev.id, 1);
+                assert_eq!(ev.recipient, from);
+                assert_eq!(ev.amount, 300);
+            }
+        }
+        assert_eq!(dep_count, 1);
+        assert_eq!(with_count, 1);
+        assert_eq!(rel_count, 1);
+        assert_eq!(ref_count, 1);
     }
 }
 

@@ -356,12 +356,10 @@ fn a_self_upgrade_record_naming_an_account_is_refused() {
     let fresh = hash(&h.env, 44);
     h.registry
         .add_approved_wasm(&h.admin, &ModuleKind::Organization, &fresh);
-    h.registry
-        .register_version(&h.admin, &ModuleKind::Organization, &4, &bogus, &fresh);
-
     assert_eq!(
-        h.planner.try_plan(&h.registry.address, &fresh),
-        Err(Ok(Error::InvalidInput))
+        h.registry
+            .try_register_version(&h.admin, &ModuleKind::Organization, &4, &bogus, &fresh),
+        Err(Ok(Error::InvalidAddress))
     );
 }
 

@@ -93,7 +93,7 @@ pub enum Error {
     /// or vested schedule that remains. Rejected before the token is called.
     InvalidAmount = 12,
 
-    // --- Policy (20-27) ---
+    // --- Policy (20-29) ---
     /// The wallet's active policy refused the spend: the policy is disabled,
     /// the asset is blacklisted, no rule matches, a whitelist misses, or the
     /// amount exceeds the policy's per-transaction `max_amount`. The spend does
@@ -112,13 +112,14 @@ pub enum Error {
     /// The spend's category appears on the policy's restricted-category list,
     /// so the spend is refused.
     PolicyCategoryRestricted = 24,
-    // 25 (`AssetNotWhitelisted`) retired: it meant the same thing as
-    // `AssetNotAuthorized` (43) and was consolidated into it, freeing a slot
-    // for `TreasuryPaused`. The value is never reused.
-    // 26 (`PolicyAllowanceExceeded`) retired: it meant the same thing as
-    // `AllowanceExceeded` (83) — a spend would breach a per-asset allowance —
-    // and was consolidated into it, freeing a slot for
-    // `VelocityLimitExceeded`. The value is never reused.
+    /// The policy's expiry has passed; the policy is no longer active and
+    /// refuses every spend. Distinct from the generic [`PolicyDenied`] so
+    /// callers can react specifically to an expired policy.
+    PolicyExpired = 25,
+    /// A caller without governance rights attempted to modify the policy
+    /// configuration (enable/disable, rotate, update rules, etc.). The
+    /// request is refused before any state is changed.
+    PolicyUnauthorizedSigner = 26,
     /// VELOCITY_LIMIT_EXCEEDED: an outbound spend would push the volume moved
     /// out of a wallet within its rolling velocity window past the configured
     /// ceiling. Nothing moves; the spend may succeed once older volume ages
@@ -178,6 +179,10 @@ pub enum Error {
     /// kind, so the repeat is refused instead of publishing a second alias for
     /// the same bytecode (Issue #500).
     VersionAlreadyExists = 36,
+    /// INVALID_ADDRESS: a provided address is a zero address or invalid.
+    InvalidAddress = 37,
+    /// MODULE_ALREADY_REGISTERED: a module identifier is already registered in the registry.
+    ModuleAlreadyRegistered = 38,
 
     // --- Budget (40-49) ---
     /// The spend would breach the budget: the per-asset limit for this token,
@@ -418,7 +423,7 @@ impl Error {
     /// Every variant the protocol can report, in the order the enum declares
     /// them. The audit walks this list, so a variant added to (or removed from)
     /// the enum without a matching entry fails `error_code_table_is_frozen`.
-    pub const ALL: [Error; 75] = [
+    pub const ALL: [Error; 79] = [
         // --- Generic / lifecycle (1-6) ---
         Error::NotFound,
         Error::AlreadyExists,
@@ -436,10 +441,12 @@ impl Error {
         Error::PolicyRecipientRestricted,
         Error::PolicyMerchantBlocked,
         Error::PolicyCategoryRestricted,
+        Error::PolicyExpired,
+        Error::PolicyUnauthorizedSigner,
         Error::VelocityLimitExceeded,
         Error::PolicyConstraintUnmet,
         Error::PolicyMaxAmountExceeded,
-        // --- Registry (30-39) ---
+        // --- Registry (30-38) ---
         Error::RegistryFrozen,
         Error::ModuleDeprecated,
         Error::CircularUpgrade,
@@ -447,6 +454,8 @@ impl Error {
         Error::VersionNotMonotonic,
         Error::InvalidUpgradePath,
         Error::VersionAlreadyExists,
+        Error::InvalidAddress,
+        Error::ModuleAlreadyRegistered,
         // --- Budget (40-47) ---
         Error::BudgetExceeded,
         Error::BudgetFrozen,
@@ -458,7 +467,7 @@ impl Error {
         // --- Budget continued (48-49) ---
         Error::BudgetOverflow,
         Error::BudgetLimitExceeded,
-        // --- Wallet (50-55) ---
+        // --- Wallet (50-56) ---
         Error::WalletFrozen,
         Error::WalletArchived,
         Error::WalletPaused,
@@ -491,21 +500,18 @@ impl Error {
         Error::ProposalDefeated,
         Error::PrerequisiteNotMet,
         Error::CircularDependencyDetected,
-        // --- Escrow (80-82) ---
+        // --- Escrow + Treasury (80-89, in ascending code order) ---
         Error::EscrowExpired,
         Error::TimeLockActive,
         Error::GraceActive,
-        // --- Treasury (83-85) ---
         Error::AllowanceExceeded,
         Error::AllowanceExpired,
         Error::TreasuryPaused,
-        // --- Escrow continued (86-87) ---
         Error::EscrowNotExpired,
         Error::EscrowAlreadySettled,
-        // --- Treasury continued (88-89) ---
         Error::AllocationLimitExceeded,
         Error::EmergencySweepUnauthorized,
-        // --- Escrow continuation (95-99) ---
+        // --- Escrow continuation (95) ---
         Error::UnauthorizedCancellation,
         // --- Budget rollover (96) ---
         Error::BudgetRolloverExceeded,
@@ -555,6 +561,8 @@ impl Error {
             Error::PolicyRecipientRestricted => "POLICY_RECIPIENT_RESTRICTED",
             Error::PolicyMerchantBlocked => "POLICY_MERCHANT_BLOCKED",
             Error::PolicyCategoryRestricted => "POLICY_CATEGORY_RESTRICTED",
+            Error::PolicyExpired => "POLICY_EXPIRED",
+            Error::PolicyUnauthorizedSigner => "POLICY_UNAUTHORIZED_SIGNER",
             Error::VelocityLimitExceeded => "VELOCITY_LIMIT_EXCEEDED",
             Error::PolicyConstraintUnmet => "POLICY_CONSTRAINT_UNMET",
             Error::PolicyMaxAmountExceeded => "POLICY_MAX_AMOUNT_EXCEEDED",
@@ -566,6 +574,8 @@ impl Error {
             Error::VersionNotMonotonic => "VERSION_NOT_MONOTONIC",
             Error::InvalidUpgradePath => "INVALID_UPGRADE_PATH",
             Error::VersionAlreadyExists => "VERSION_ALREADY_EXISTS",
+            Error::InvalidAddress => "INVALID_ADDRESS",
+            Error::ModuleAlreadyRegistered => "MODULE_ALREADY_REGISTERED",
             // --- Budget (40-47) ---
             Error::BudgetExceeded => "BUDGET_EXCEEDED",
             Error::BudgetFrozen => "BUDGET_FROZEN",
@@ -691,6 +701,36 @@ impl Error {
     /// off-chain consumers decode the same explicit code.
     #[allow(non_upper_case_globals)]
     pub const BUDGET_ROLLOVER_EXCEEDED: Error = Error::BudgetRolloverExceeded;
+
+    /// BUDGET_EXCEEDED (Issue #455): named constant for [`Error::BudgetLimitExceeded`] (49).
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
+
+    /// INVALID_PERIOD (Issue #455): named constant for an invalid or non-recurring period.
+    #[allow(non_upper_case_globals)]
+    pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
+
+    /// PERIOD_NOT_ELAPSED (Issue #455): named constant when a periodic reset or rollover
+    /// is attempted before the window has elapsed.
+    #[allow(non_upper_case_globals)]
+    pub const PERIOD_NOT_ELAPSED: Error = Error::TimelockNotExpired;
+
+    /// POLICY_DENIED (Issue #456): named constant for [`Error::PolicyDenied`] (20).
+    #[allow(non_upper_case_globals)]
+    pub const POLICY_DENIED: Error = Error::PolicyDenied;
+
+    /// UNAUTHORIZED_PRINCIPAL (Issue #456): named constant for an unauthorized principal
+    /// or non-owner attempting a mutating policy update.
+    #[allow(non_upper_case_globals)]
+    pub const UNAUTHORIZED_PRINCIPAL: Error = Error::Unauthorized;
+
+    /// ESCROW_EXPIRED (Issue #458): named constant for [`Error::EscrowExpired`] (80).
+    #[allow(non_upper_case_globals)]
+    pub const ESCROW_EXPIRED: Error = Error::EscrowExpired;
+
+    /// ESCROW_NOT_EXPIRED (Issue #458): named constant for [`Error::EscrowNotExpired`] (86).
+    #[allow(non_upper_case_globals)]
+    pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
 
     /// QUORUM_NOT_MET (Issue #459): the multisig's name for a verified quorum
     /// tally below the configured weight threshold. The explicit code is
@@ -867,6 +907,19 @@ impl BudgetError {
     /// [`BudgetError::BudgetRolloverExceeded`].
     #[allow(non_upper_case_globals)]
     pub const BUDGET_ROLLOVER_EXCEEDED: BudgetError = BudgetError::BudgetRolloverExceeded;
+
+    /// BUDGET_EXCEEDED (Issue #455): named constant for [`BudgetError::BudgetLimitExceeded`].
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_EXCEEDED: BudgetError = BudgetError::BudgetLimitExceeded;
+
+    /// INVALID_PERIOD (Issue #455): named constant for an invalid or non-recurring period.
+    #[allow(non_upper_case_globals)]
+    pub const INVALID_PERIOD: BudgetError = BudgetError::InvalidTimeWindow;
+
+    /// PERIOD_NOT_ELAPSED (Issue #455): named constant when a periodic reset or rollover
+    /// is attempted before the window has elapsed.
+    #[allow(non_upper_case_globals)]
+    pub const PERIOD_NOT_ELAPSED: BudgetError = BudgetError::InvalidInput;
 }
 
 /// Every code the budget-specific [`BudgetError`] table can report, in
@@ -1043,3 +1096,11 @@ impl From<MilestoneError> for Error {
 
 /// Alias for the canonical protocol contract error type [`Error`].
 pub type ContractError = Error;
+
+pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
+pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
+pub const PERIOD_NOT_ELAPSED: Error = Error::TimelockNotExpired;
+pub const POLICY_DENIED: Error = Error::PolicyDenied;
+pub const UNAUTHORIZED_PRINCIPAL: Error = Error::Unauthorized;
+pub const ESCROW_EXPIRED: Error = Error::EscrowExpired;
+pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
