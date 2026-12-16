@@ -1556,11 +1556,8 @@ impl WalletContract {
         param_timelock: u64,
     ) -> Result<(), Error> {
         let now = env.ledger().timestamp();
-        let effective = if param_timelock > 0 {
-            param_timelock
-        } else {
-            storage::read_timelock(env, wallet_id)
-        };
+        let stored = storage::read_timelock(env, wallet_id);
+        let effective = param_timelock.max(stored);
         if effective > 0 && now < effective {
             return Err(Error::TimelockNotExpired);
         }

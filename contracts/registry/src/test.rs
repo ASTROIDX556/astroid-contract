@@ -4359,3 +4359,30 @@ fn preflight_on_an_unknown_organization_is_not_found() {
         Err(Ok(Error::NotFound))
     );
 }
+
+#[test]
+fn validate_upgrade_enforces_wallet_upgrade_hook() {
+    let h = setup_path();
+    let hook_id = h.env.register_contract(None, MockWalletUpgradeHook);
+    h.client.set_wallet_upgrade_hook(&h.admin, &hook_id);
+
+    // Target v2 passes when not flagged invalid
+    assert_eq!(
+        h.client.validate_upgrade(&h.org, &ModuleKind::Wallet, &2),
+        h.v2
+    );
+
+    // Flag v2 as invalid on the hook: preflight validate_upgrade must reject it
+    // with the exact same error code upgrade_module reports
+    MockWalletUpgradeHook::mark_invalid(&h.env, &hook_id, &h.v2);
+    assert_eq!(
+        h.client
+            .try_validate_upgrade(&h.org, &ModuleKind::Wallet, &2),
+        Err(Ok(Error::InvalidUpgradeAddress))
+    );
+    assert_eq!(
+        h.client
+            .try_upgrade_module(&h.owner, &h.org, &ModuleKind::Wallet, &2),
+        Err(Ok(Error::InvalidUpgradeAddress))
+    );
+}

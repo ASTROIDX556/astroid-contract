@@ -2010,6 +2010,7 @@ impl EscrowContract {
             store_escrow(&env, id, &escrow);
         }
 
+        events::escrow_funds_released(&env, id, &escrow.recipient, payout);
         events::emit(
             &env,
             events::topic::ESCROW,
