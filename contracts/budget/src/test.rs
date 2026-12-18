@@ -427,6 +427,37 @@ fn get_missing_budget_fails_not_found() {
     assert_eq!(res, Err(Ok(Error::NotFound)));
 }
 
+#[test]
+fn rollover_not_allowed_error() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::Weekly,
+        &false,
+        &0,
+    );
+    h.env.ledger().set_timestamp(1_000 + 604_800);
+    let res = h.client.try_rollover(&h.owner, &id(&h.env, "eng"));
+    assert_eq!(res, Err(Ok(Error::BudgetRolloverNotAllowed)));
+}
+
+#[test]
+fn reset_bounds_exceeded_error() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let res = h.client.try_reset(&h.owner, &id(&h.env, "eng"));
+    assert_eq!(res, Err(Ok(Error::BudgetResetBoundsExceeded)));
+}
+
 // ---------------------------------------------------------------------------
 // Recurring allowance hooks
 // ---------------------------------------------------------------------------
