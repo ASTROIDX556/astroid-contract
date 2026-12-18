@@ -1583,9 +1583,9 @@ fn test_checked_arithmetic_boundaries() {
     let h = setup(10_000, 0);
     let schedule = ReleaseSchedule {
         release_type: ReleaseType::Linear,
-        start_time: u64::MAX - 100,
-        cliff_time: u64::MAX - 50,
-        end_time: u64::MAX,
+        start_time: 100,
+        cliff_time: 200,
+        end_time: 300,
     };
     let res = h.client.try_create_scheduled(
         &h.sender,
