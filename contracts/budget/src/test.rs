@@ -310,6 +310,25 @@ fn explicit_rollover_requires_owner() {
 }
 
 #[test]
+fn expired_budget_rejects_consume_with_budget_expired_error() {
+    let env = Env::default();
+    let contract_id = env.register(BudgetContract, ());
+    let client = BudgetContractClient::new(&env, &contract_id);
+    let owner = Address::generate(&env);
+    let budget_id = String::from_str(&env, "expired-budget");
+
+    let now = 1000;
+    env.ledger().set_timestamp(now);
+
+    client.allocate(&owner, &budget_id, &1000, &Period::None, &false, &500);
+
+    env.ledger().set_timestamp(501);
+
+    let res = client.try_consume(&owner, &budget_id, &100);
+    assert_eq!(res, Err(Ok(Error::BudgetExpired)));
+}
+
+#[test]
 fn expired_budget_rejects_consume() {
     let h = setup();
     // Expires at t = 10_000.
