@@ -46,7 +46,8 @@ pub mod proposal_integration;
 pub mod proposal_timelock;
 #[cfg(test)]
 pub mod proposal_to_wallet_execution;
-mod multisig_proposal_flow;
+#[cfg(test)]
+pub mod multisig_proposal_flow;
 #[cfg(test)]
 pub mod registry_batch;
 #[cfg(test)]
