@@ -3346,3 +3346,37 @@ fn wallet_execution_with_parameterized_timelock() {
         .withdraw_with_timelock(&owner, &id, &h.token, &300, &target_time);
     assert_eq!(h.client.balance(&id, &h.token), 1_200);
 }
+
+#[test]
+fn parameterized_timelock_cannot_bypass_stored_timelock() {
+    let h = setup();
+    let owner = Address::generate(&h.env);
+    let id = h.client.create_wallet(&owner);
+    let to = Address::generate(&h.env);
+    mint(&h, &owner, 1_000);
+    h.client.deposit(&id, &owner, &h.token, &1_000);
+
+    let now = 5_000;
+    h.env.ledger().with_mut(|l| l.timestamp = now);
+    let stored_unlock = now + 1_000;
+    h.client.set_timelock(&owner, &id, &stored_unlock);
+
+    // Passing a shorter non-zero scheduled_execution_time must NOT bypass stored timelock
+    assert_eq!(
+        h.client
+            .try_transfer_with_timelock(&owner, &id, &to, &h.token, &200, &1),
+        Err(Ok(Error::TimelockNotExpired))
+    );
+    assert_eq!(
+        h.client
+            .try_withdraw_with_timelock(&owner, &id, &h.token, &200, &now),
+        Err(Ok(Error::TimelockNotExpired))
+    );
+
+    // Once the stored timelock expires, execution succeeds
+    h.env.ledger().with_mut(|l| l.timestamp = stored_unlock);
+    h.client
+        .transfer_with_timelock(&owner, &id, &to, &h.token, &200, &1);
+    assert_eq!(h.client.balance(&id, &h.token), 800);
+    assert_eq!(token_balance(&h, &to), 200);
+}

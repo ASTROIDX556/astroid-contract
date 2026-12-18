@@ -1478,7 +1478,11 @@ impl RegistryContract {
     ) -> Result<Address, Error> {
         Self::check_frozen(&env)?;
         require_non_empty(&org)?;
-        Ok(Self::plan_upgrade(&env, &org, kind, target_version)?.address)
+        let plan = Self::plan_upgrade(&env, &org, kind, target_version)?;
+        if kind == ModuleKind::Wallet {
+            Self::check_wallet_module_hook(&env, &plan.address)?;
+        }
+        Ok(plan.address)
     }
 
     /// Owner-gated pre-flight that validates a version transition and publishes
