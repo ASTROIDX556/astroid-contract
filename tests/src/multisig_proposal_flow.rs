@@ -187,7 +187,7 @@ fn test_multisig_proposal_expired() {
     h.env.ledger().set_timestamp(2_500);
 
     let s0 = h.signers.get(0).unwrap();
-    let s1 = h.signers.get(1).unwrap();
+    let _s1 = h.signers.get(1).unwrap();
 
     let res_approve = h.proposal_client.try_approve(&s0, &proposal_id);
     assert_eq!(res_approve, Err(Ok(Error::ProposalExpired)));
