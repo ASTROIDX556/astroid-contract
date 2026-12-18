@@ -58,6 +58,81 @@ pub fn escrow_funded(env: &Env, escrow_id: u64, sender: &Address, amount: i128) 
         (sender.clone(), amount),
     );
 }
+
+/// Standardized wallet transfer event payload (Issue #462 / #538).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalletTransferEvent {
+    pub wallet_id: u64,
+    pub from: Address,
+    pub to: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Standardized treasury allocation event payload (Issue #462 / #538).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryAllocationEvent {
+    pub org: String,
+    pub recipient: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+pub fn emit_wallet_transfer(
+    env: &Env,
+    wallet_id: u64,
+    from: &Address,
+    to: &Address,
+    asset: &Address,
+    amount: i128,
+) {
+    let timestamp = env.ledger().timestamp();
+    env.events().publish(
+        (topic::WALLET, symbol_short!("transfer"), wallet_id),
+        WalletTransferEvent {
+            wallet_id,
+            from: from.clone(),
+            to: to.clone(),
+            asset: asset.clone(),
+            amount,
+            timestamp,
+        },
+    );
+}
+
+pub fn emit_treasury_allocation(
+    env: &Env,
+    org: &String,
+    recipient: &Address,
+    asset: &Address,
+    amount: i128,
+) {
+    let timestamp = env.ledger().timestamp();
+    env.events().publish(
+        (topic::TREASURY, symbol_short!("allocate"), org.clone()),
+        TreasuryAllocationEvent {
+            org: org.clone(),
+            recipient: recipient.clone(),
+            asset: asset.clone(),
+            amount,
+            timestamp,
+        },
+    );
+    publish(
+        env,
+        ContractEvent::TreasuryDeposited {
+            org: org.clone(),
+            from: recipient.clone(),
+            asset: asset.clone(),
+            amount,
+            balance: amount,
+        },
+    );
+}
 /// Canonical topic categories (Issue #493).
 ///
 /// The first topic of every tuple-topic event is one of these symbols. They
@@ -458,6 +533,9 @@ pub enum ContractEvent {
     },
     /// A policy rejected a transfer.
     PolicyViolation { policy_id: String, reason: Symbol },
+    /// Spending velocity rate limit exceeded.
+    PolicyVelocityExceeded { policy_id: String, agent: Address, amount: i128, limit: i128, window_seconds: u64 },
+
     /// An escrow was created and funded: custody of the listed assets moved
     /// from the sender to the contract (Issue #292).
     EscrowCreated {
@@ -762,6 +840,18 @@ pub fn publish(env: &Env, event: ContractEvent) {
         ContractEvent::PolicyViolation { policy_id, reason } => {
             env.events()
                 .publish((Symbol::new(env, "PolicyViolation"),), (policy_id, reason));
+        }
+        ContractEvent::PolicyVelocityExceeded {
+            policy_id,
+            agent,
+            amount,
+            limit,
+            window_seconds,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyVelocityExceeded"),),
+                (policy_id, agent, amount, limit, window_seconds),
+            );
         }
         ContractEvent::TreasuryFrozen { org } => {
             env.events()
