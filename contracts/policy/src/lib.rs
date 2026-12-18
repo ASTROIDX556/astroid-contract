@@ -1055,9 +1055,10 @@ impl PolicyContract {
             window_seconds,
             max_amount,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::PolicyVelocityLimit(policy_id.clone(), agent.clone()), &limit);
+        env.storage().persistent().set(
+            &DataKey::PolicyVelocityLimit(policy_id.clone(), agent.clone()),
+            &limit,
+        );
         Ok(())
     }
 
@@ -1068,24 +1069,35 @@ impl PolicyContract {
         amount: i128,
     ) -> Result<(), Error> {
         require_positive_amount(amount)?;
-        let limit: PolicyVelocityLimit = match env
-            .storage()
-            .persistent()
-            .get(&DataKey::PolicyVelocityLimit(policy_id.clone(), agent.clone()))
-        {
-            Some(l) => l,
-            None => return Ok(()),
-        };
+        let limit: PolicyVelocityLimit =
+            match env
+                .storage()
+                .persistent()
+                .get(&DataKey::PolicyVelocityLimit(
+                    policy_id.clone(),
+                    agent.clone(),
+                )) {
+                Some(l) => l,
+                None => return Ok(()),
+            };
         if limit.window_seconds == 0 || limit.max_amount == 0 {
             return Ok(());
         }
         let now = env.ledger().timestamp();
         let window_start = now.saturating_sub(limit.window_seconds);
-        
+
         let mut total_spent: i128 = 0;
         let mut t = now;
         while t > window_start {
-            if let Some(amt) = env.storage().persistent().get::<_, i128>(&DataKey::PolicyVelocitySpend(policy_id.clone(), agent.clone(), t)) {
+            if let Some(amt) =
+                env.storage()
+                    .persistent()
+                    .get::<_, i128>(&DataKey::PolicyVelocitySpend(
+                        policy_id.clone(),
+                        agent.clone(),
+                        t,
+                    ))
+            {
                 total_spent = checked_add(total_spent, amt)?;
             }
             if t == 0 {

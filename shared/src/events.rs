@@ -534,7 +534,13 @@ pub enum ContractEvent {
     /// A policy rejected a transfer.
     PolicyViolation { policy_id: String, reason: Symbol },
     /// Spending velocity rate limit exceeded.
-    PolicyVelocityExceeded { policy_id: String, agent: Address, amount: i128, limit: i128, window_seconds: u64 },
+    PolicyVelocityExceeded {
+        policy_id: String,
+        agent: Address,
+        amount: i128,
+        limit: i128,
+        window_seconds: u64,
+    },
 
     /// An escrow was created and funded: custody of the listed assets moved
     /// from the sender to the contract (Issue #292).

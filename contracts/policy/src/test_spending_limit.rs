@@ -69,9 +69,14 @@ impl<'a> T<'a> {
     }
 
     fn set_velocity(&self, window_secs: u64, max_amount: i128) {
-        self.policy
-            .set_velocity_limit(&self.owner, &self.id(), &self.agent, &window_secs, &max_amount);
-}
+        self.policy.set_velocity_limit(
+            &self.owner,
+            &self.id(),
+            &self.agent,
+            &window_secs,
+            &max_amount,
+        );
+    }
 
     fn check_velocity(&self, amount: i128) -> Result<(), Error> {
         match self
@@ -480,7 +485,7 @@ fn limits_are_scoped_per_agent_and_per_policy() {
     assert_eq!(t.policy.get_agent_daily_spend(&other, &t.agent).spent, 0);
 }
 
-// --- velocity rate-limiting tests --- 
+// --- velocity rate-limiting tests ---
 
 #[test]
 fn test_velocity_limit_basic_enforcement() {
