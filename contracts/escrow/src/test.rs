@@ -1598,7 +1598,6 @@ fn test_checked_arithmetic_boundaries() {
     );
     assert!(res.is_err());
 }
-
 // --- Time-lock validation on `release` (Issue #238, #332) ---
 
 #[test]
