@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Policy Contract
 //!
 //! Verifies that a proposed transfer complies with the ACTIVE policy

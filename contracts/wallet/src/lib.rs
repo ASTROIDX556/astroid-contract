@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Wallet Contract
 //!
 //! Programmable, stateful custody wallets for AI agents. The contract is the

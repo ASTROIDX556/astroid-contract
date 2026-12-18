@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Treasury Contract
 //!
 //! Custodies organizational funds and enforces governance on every outbound
