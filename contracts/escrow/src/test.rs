@@ -58,7 +58,9 @@ fn test_math_overflow_and_boundary_guards() {
     let sender = Address::generate(&env);
     let recipient = Address::generate(&env);
     let arbiter = Address::generate(&env);
-    let asset = env.register_stellar_asset_contract_v2(sender.clone()).address();
+    let asset = env
+        .register_stellar_asset_contract_v2(sender.clone())
+        .address();
     client.approve_token(&admin, &asset);
 
     let assets: Vec<AssetAmount> = vec![
