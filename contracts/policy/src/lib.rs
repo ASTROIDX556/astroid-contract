@@ -356,6 +356,8 @@ struct RuleEvaluationContext {
     recipient_blacklisted: Option<bool>,
     merchant_blacklisted: Option<bool>,
     recipient_whitelisted: Option<bool>,
+    asset_whitelisted: Option<bool>,
+    allowance_permits: Option<bool>,
 }
 
 impl RuleEvaluationContext {
