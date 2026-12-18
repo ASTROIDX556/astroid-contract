@@ -1,14 +1,11 @@
+#![cfg(test)]
+
+use super::*;
+use soroban_sdk::{Env, Address, BytesN, String};
 use astroid_shared::errors::Error;
 use astroid_shared::types::AssetAmount;
-use soroban_sdk::{
-    testutils::{Address as _, Events, Ledger},
-    vec, Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal, Val, Vec,
-};
+use crate::{CompositeVerdict, PolicyCombinationStrategy, RuleDenial, RuleSource};
 
-use crate::{
-    PolicyContract, PolicyContractClient, PolicyDecision, PolicyDenialReason, RuleNode, RuleOp,
-    RuleTree, TransactionPayload, MAX_POLICY_RULES, MAX_WHITELIST_BATCH,
-};
 
 struct DetRng(u64);
 
@@ -179,8 +176,6 @@ fn standard_policy_violation_event_emitted() {
     assert_event(&env, "PolicyViolation");
 }
 
-// --- Merchant blacklist tests ---
-
 #[test]
 fn merchant_blacklist_blocks_transfers() {
     let env = Env::default();
@@ -313,8 +308,6 @@ fn merchant_blocked_event_emitted() {
     );
     assert_event(&env, "PolicyViolation");
 }
-
-// --- Category blacklist tests ---
 
 #[test]
 fn category_blacklist_blocks_categories() {
@@ -484,8 +477,6 @@ fn category_restricted_event_emitted() {
     assert_event(&env, "PolicyViolation");
 }
 
-// --- Issue #37: Asset whitelist tests ---
-
 #[test]
 fn asset_whitelist_allows_whitelisted_asset() {
     let env = Env::default();
@@ -612,8 +603,6 @@ fn asset_whitelist_violation_event_emitted() {
     let _ = p.try_check_transfer(&String::from_str(&env, "max_txn"), &asset, &recip, &100);
     assert_event(&env, "PolicyViolation");
 }
-
-// --- Multi-token allowance tests ---
 
 /// Register a fresh policy with unlimited policy bounds so only the allowance
 /// gate is exercised.
@@ -823,8 +812,6 @@ fn allowance_remove_restores_unlimited() {
         .is_ok());
 }
 
-// --- Composite rule tests ---
-
 fn composite_setup<'a>(env: &'a Env, owner: &Address) -> PolicyContractClient<'a> {
     let id = env.register_contract(None, PolicyContract);
     let client = PolicyContractClient::new(env, &id);
@@ -889,8 +876,6 @@ fn single_addr_tree(op: RuleOp, addr: Address, env: &Env) -> RuleTree {
     tree
 }
 
-// --- Leaf rule: MaxAmount ---
-
 #[test]
 fn composite_max_amount_passes() {
     let env = Env::default();
@@ -925,8 +910,6 @@ fn composite_max_amount_denies() {
         Err(Ok(Error::PolicyDenied))
     );
 }
-
-// --- Leaf rule: AllowedRecipient ---
 
 #[test]
 fn composite_allowed_recipient_passes() {
@@ -964,8 +947,6 @@ fn composite_allowed_recipient_denies() {
     );
 }
 
-// --- Leaf rule: AllowedAsset ---
-
 #[test]
 fn composite_allowed_asset_passes() {
     let env = Env::default();
@@ -1001,12 +982,6 @@ fn composite_allowed_asset_denies() {
         Err(Ok(Error::PolicyDenied))
     );
 }
-
-// --- AND combinator ---
-// Tree layout for AND(a, b):
-//   [0] RuleNode { op: And, children_start: 1, children_end: 2 }
-//   [1] RuleNode { op: a }
-//   [2] RuleNode { op: b }
 
 #[test]
 fn composite_and_all_pass() {
@@ -1083,12 +1058,6 @@ fn composite_and_empty_children_rejected_at_registration() {
         Err(Ok(Error::InvalidInput))
     );
 }
-
-// --- OR combinator ---
-// Tree layout for OR(a, b):
-//   [0] RuleNode { op: Or, children_start: 1, children_end: 2 }
-//   [1] a
-//   [2] b
 
 #[test]
 fn composite_or_first_passes() {
@@ -1200,11 +1169,6 @@ fn composite_or_empty_children_rejected_at_registration() {
     );
 }
 
-// --- NOT combinator ---
-// Tree layout for NOT(MaxAmount(100)):
-//   [0] RuleNode { op: Not, children_start: 1, children_end: 2 }
-//   [1] RuleNode { op: MaxAmount, value_i128: 100 }
-
 #[test]
 fn composite_not_inverts_pass_to_deny() {
     let env = Env::default();
@@ -1257,14 +1221,6 @@ fn composite_not_inverts_deny_to_pass() {
         .try_check_transfer(&String::from_str(&env, "cr"), &asset, &recip, &150)
         .is_ok());
 }
-
-// --- Nested combinations ---
-// Tree layout for OR( AND(MaxAmount(500), AllowedRecipient(allowed)), AllowedAsset(asset) ):
-//   [0] RuleNode { op: Or, children_start: 1, children_end: 3 }
-//   [1] RuleNode { op: And, children_start: 3, children_end: 5 }
-//   [2] RuleNode { op: AllowedAsset, value_address: asset }
-//   [3] RuleNode { op: MaxAmount, value_i128: 500 }
-//   [4] RuleNode { op: AllowedRecipient, value_address: allowed }
 
 #[test]
 fn composite_nested_and_or() {
@@ -1373,10 +1329,6 @@ fn composite_deeply_nested_not_of_and() {
         .is_ok());
 }
 
-// --- Recursion depth limit ---
-// Build a chain of 15 nested Not nodes (exceeds MAX_RULE_DEPTH = 10)
-// Layout: [0] Not -> [1] Not -> [2] Not -> ... -> [15] MaxAmount(i128::MAX)
-
 #[test]
 fn composite_depth_exceeded() {
     let env = Env::default();
@@ -1412,8 +1364,6 @@ fn composite_depth_exceeded() {
         Err(Ok(Error::InvalidInput))
     );
 }
-
-// --- Clear / management ---
 
 #[test]
 fn composite_clear_rule_restores_permissive() {
@@ -1518,8 +1468,6 @@ fn composite_set_empty_tree_fails() {
     assert!(result.is_err());
 }
 
-// --- Rule evaluation event emitted ---
-
 #[test]
 fn composite_rule_denied_event_emitted() {
     let env = Env::default();
@@ -1535,8 +1483,6 @@ fn composite_rule_denied_event_emitted() {
     let _ = p.try_check_transfer(&String::from_str(&env, "cr"), &asset, &recip, &100);
     assert_event(&env, "PolicyViolation");
 }
-
-// --- Evaluate composite rule view function ---
 
 #[test]
 fn composite_evaluate_view_passes() {
@@ -1605,8 +1551,6 @@ fn composite_evaluate_no_rule_permissive() {
     );
 }
 
-// --- Realistic scenario: max amount OR specific vendor whitelist ---
-
 #[test]
 fn composite_realistic_max_amount_or_vendor_whitelist() {
     let env = Env::default();
@@ -1656,13 +1600,6 @@ fn composite_realistic_max_amount_or_vendor_whitelist() {
     );
 }
 
-// --- Realistic scenario: NOT recipient blacklisted AND max amount ---
-// Tree layout for AND(NOT(RecipientBlacklisted), MaxAmount(1000)):
-//   [0] AND { children_start: 1, children_end: 3 }
-//   [1] NOT { children_start: 3, children_end: 4 }
-//   [2] MaxAmount(1000)
-//   [3] RecipientBlacklisted
-
 #[test]
 fn composite_realistic_not_blacklisted_and_max_amount() {
     let env = Env::default();
@@ -1709,8 +1646,6 @@ fn composite_realistic_not_blacklisted_and_max_amount() {
         Err(Ok(Error::PolicyRecipientRestricted))
     );
 }
-
-// --- asset deny list ---
 
 #[test]
 fn blacklisted_asset_is_denied() {
@@ -1841,8 +1776,6 @@ fn only_the_owner_can_manage_the_blacklist() {
         Err(Ok(Error::PolicyUnauthorizedSigner))
     );
 }
-
-// --- Multi-asset spending requests (Issue #237) ---
 
 fn entry(asset: &Address, amount: i128) -> AssetAmount {
     AssetAmount {
@@ -2276,9 +2209,8 @@ fn recording_spend_requires_the_callers_signature() {
     assert!(matches!(r, Err(Err(_))));
 }
 
-// --- Rate-limited (recurring) allowances (Issue #237) ---
-
 const START: u64 = 1_000;
+
 const WINDOW: u64 = 100;
 
 /// A policy with a 1_000-per-100s rate limit on `asset`, configured at
@@ -2532,12 +2464,6 @@ fn expired_rate_limit_stays_denied_after_a_reset() {
         Err(Ok(Error::AllowanceExpired))
     );
 }
-
-// --- Multi-rule composition (rule stack) tests ---
-//
-// A policy may stack several independent rule trees. All of them must pass for
-// `check_transfer` to authorize a transaction: the evaluation short-circuits on
-// the first failing rule with `Error::PolicyDenied`.
 
 /// A chain of 15 nested `Not` nodes — structurally valid (so registration
 /// accepts it) but deeper than `MAX_RULE_DEPTH`, so evaluating it fails with
@@ -3070,12 +2996,6 @@ fn multi_rule_stack_is_scoped_to_its_policy() {
     assert!(p.try_check_transfer(&other, &asset, &recip, &100).is_ok());
 }
 
-// --- Recipient whitelist (Issue #63) tests ---
-//
-// A policy owns a dynamic directory of approved destinations. While whitelist
-// mode is active only listed recipients may be targeted, an empty directory
-// fails closed, and a miss is rejected with `Error::PolicyDenied`.
-
 /// Register a policy with no scalar gates so only the recipient whitelist gate
 /// decides the outcome.
 fn whitelist_setup<'a>(env: &'a Env, owner: &Address, policy_id: &str) -> PolicyContractClient<'a> {
@@ -3454,8 +3374,6 @@ fn short_form_whitelist_api_manages_entries() {
         Err(Ok(Error::PolicyDenied))
     );
 }
-
-// --- Policy Combination Strategies (All vs Any) ---
 
 #[test]
 fn rule_combination_all_requires_all_rules_to_pass() {
@@ -3838,15 +3756,6 @@ fn rule_combination_any_short_circuits_on_first_pass() {
         .is_ok());
 }
 
-// ---------------------------------------------------------------------------
-// Granular policy decisions (Issue #314)
-//
-// `evaluate_policy` walks the same rules as `check_transfer` but reports which
-// one refused the transaction instead of collapsing every refusal onto
-// `PolicyDenied`. These tests pin both halves of that contract: the reason each
-// rule reports, and the fact that `check_transfer`'s error codes did not move.
-// ---------------------------------------------------------------------------
-
 /// The payload `evaluate_policy` takes, built from the arguments
 /// `check_transfer` takes.
 fn transfer_payload(asset: &Address, recipient: &Address, amount: i128) -> TransactionPayload {
@@ -4098,10 +4007,6 @@ fn evaluate_policy_reports_each_rule_exactly_once() {
         "the dry run must report exactly what the write path reports"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Transfer time windows (operating hours)
-// ---------------------------------------------------------------------------
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -4407,10 +4312,6 @@ fn time_window_is_persisted_on_the_policy_record() {
     assert!(policy.enabled);
 }
 
-// ---------------------------------------------------------------------------
-// Standardized event emission (issue #222)
-// ---------------------------------------------------------------------------
-
 /// How many events were published under the two-symbol topic
 /// `(category, action)` (issue #222).
 fn event_count(env: &Env, category: &str, action: &str) -> u32 {
@@ -4516,8 +4417,6 @@ fn asset_whitelist_mode_toggle_emits_its_own_standardized_topic() {
     assert_eq!(event_count(&env, "policy", "wl_mode"), 1);
     assert_eq!(event_count(&env, "policy", "awl_mode"), 1);
 }
-
-// --- agent spending request validation hook (issue #523) -------------------
 
 #[test]
 fn validate_agent_spending_request_allows_payload_within_policy() {
@@ -4684,12 +4583,6 @@ fn seeded_policy_verification_agrees_across_evaluation_paths() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Composite policy evaluation with sub-reasons (Issue #494)
-// ---------------------------------------------------------------------------
-
-use crate::{CompositeVerdict, PolicyCombinationStrategy, RuleDenial, RuleSource};
 
 /// A composite fixture: the `max_txn` policy plus one asset and one
 /// whitelisted recipient.
@@ -5147,10 +5040,6 @@ fn transfer_dry_run_publishes_rule_deny_sub_reason_event() {
     assert_eq!(rule_deny_events(&c.env), 1);
 }
 
-// ---------------------------------------------------------------------------
-// Issue #499: composed policy evaluation pipeline
-// ---------------------------------------------------------------------------
-
 /// A policy named `pipeline` with a 1 000 ceiling and no other gates, plus its
 /// owner. The client is returned so a test can compose the pipeline itself.
 fn pipeline_setup<'a>(env: &Env) -> (PolicyContractClient<'a>, Address, String) {
@@ -5289,11 +5178,6 @@ fn pipeline_refuses_a_disabled_policy_before_any_other_rule() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Issue #448: validate policy creation limits and whitelist batches before
-// any policy state is written.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn batch_whitelist_adds_a_valid_list_atomically() {
     let env = Env::default();
@@ -5416,4 +5300,32 @@ fn policy_limits_reject_negative_amounts_but_keep_the_zero_sentinel() {
         p.try_rotate_policy(&owner, &zero, &BytesN::from_array(&env, &[3; 32]), &-1,),
         Err(Ok(Error::InvalidAmount))
     );
+}
+#[test]
+fn test_require_admin_or_wallet_unauthorized() {
+    let env = Env::default();
+    env.mock_all_auths();
+    
+    let contract_id = env.register(PolicyContract, ());
+    let client = PolicyContractClient::new(&env, &contract_id);
+    
+    let owner = Address::generate(&env);
+    let non_owner = Address::generate(&env);
+    let policy_id = String::from_str(&env, "policy-1");
+    let config_hash = BytesN::from_array(&env, &[0u8; 32]);
+    
+    client.register_policy(
+        &owner,
+        &policy_id,
+        &config_hash,
+        &1000,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+    
+    // Attempting to rotate policy with non-owner/unauthorized caller should fail auth / require_admin_or_wallet check.
+    let res = client.try_rotate_policy(&non_owner, &policy_id, &config_hash, &2000);
+    assert!(res.is_err());
 }

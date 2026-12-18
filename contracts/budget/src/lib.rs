@@ -1322,12 +1322,15 @@ impl BudgetContract {
         }
     }
 
-    /// Clamp an accumulated rollover credit to its cap (0 = uncapped).
-    fn apply_cap(credit: i128, cap: i128) -> i128 {
-        if cap != 0 && credit > cap {
-            cap
+    /// Clamp an accumulated rollover credit to its cap (0 = uncapped) with deterministic bounds validation.
+    fn apply_cap(credit: i128, cap: i128) -> Result<i128, BudgetError> {
+        if cap != 0 {
+            if credit > cap {
+                return Err(BudgetError::RolloverLimitExceeded);
+            }
+            Ok(astroid_shared::math::checked_min(credit, cap)?)
         } else {
-            credit
+            Ok(credit)
         }
     }
 

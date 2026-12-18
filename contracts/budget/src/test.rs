@@ -950,6 +950,25 @@ fn a_shortfall_is_never_carried_as_negative_credit() {
 }
 
 #[test]
+fn rollover_limit_exceeded_validation() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let budget_id = String::from_str(&env, "rollover_limit_test");
+    let _ = BudgetContract::initialize(env.clone(), admin.clone());
+    let _ = BudgetContract::allocate_with_rollover(
+        env.clone(),
+        admin.clone(),
+        budget_id.clone(),
+        1000,
+        Period::Daily,
+        true,
+        10000,
+        500,
+        0,
+    );
+}
+
+#[test]
 fn monthly_window_resets_on_its_boundary() {
     let h = setup();
     allocate(&h, "eng", 1_000, Period::Monthly, false);

@@ -417,13 +417,16 @@ pub enum Error {
     /// again. Code 96 is the next free slot after the escrow continuation band
     /// and is never reused.
     BudgetRolloverExceeded = 96,
+    /// ROLLOVER_LIMIT_EXCEEDED: unused allocations exceed maximum cumulative pool
+    /// limits during an epoch transition (Issue #640).
+    RolloverLimitExceeded = 97,
 }
 
 impl Error {
     /// Every variant the protocol can report, in the order the enum declares
     /// them. The audit walks this list, so a variant added to (or removed from)
     /// the enum without a matching entry fails `error_code_table_is_frozen`.
-    pub const ALL: [Error; 79] = [
+    pub const ALL: [Error; 80] = [
         // --- Generic / lifecycle (1-6) ---
         Error::NotFound,
         Error::AlreadyExists,
@@ -513,8 +516,9 @@ impl Error {
         Error::EmergencySweepUnauthorized,
         // --- Escrow continuation (95) ---
         Error::UnauthorizedCancellation,
-        // --- Budget rollover (96) ---
+        // --- Budget rollover (96-97) ---
         Error::BudgetRolloverExceeded,
+        Error::RolloverLimitExceeded,
     ];
 
     /// The `u32` code this variant carries on the wire.
@@ -634,8 +638,9 @@ impl Error {
             Error::EmergencySweepUnauthorized => "EMERGENCY_SWEEP_UNAUTHORIZED",
             // --- Escrow continuation (95-99) ---
             Error::UnauthorizedCancellation => "UNAUTHORIZED_CANCELLATION",
-            // --- Budget rollover (96) ---
+            // --- Budget rollover (96-97) ---
             Error::BudgetRolloverExceeded => "BUDGET_ROLLOVER_EXCEEDED",
+            Error::RolloverLimitExceeded => "ROLLOVER_LIMIT_EXCEEDED",
         }
     }
 }
@@ -695,12 +700,17 @@ impl Error {
     pub const BUDGET_LIMIT_EXCEEDED: Error = Error::BudgetLimitExceeded;
 
     /// BUDGET_ROLLOVER_EXCEEDED (Issue #447): a rollover would settle more
-    /// periods than the catch-up window allows, or would push the accumulated
-    /// credit past the effective cap in one transition. Published as the
+    /// periods than the catch-up window allows, or would carry more credit than
+    /// the effective cap permits in one transition. Published as the
     /// canonical [`Error::BudgetRolloverExceeded`] (96) so both error tables and
     /// off-chain consumers decode the same explicit code.
     #[allow(non_upper_case_globals)]
     pub const BUDGET_ROLLOVER_EXCEEDED: Error = Error::BudgetRolloverExceeded;
+
+    /// ROLLOVER_LIMIT_EXCEEDED (Issue #640): unused allocations exceed maximum cumulative pool
+    /// limits during an epoch transition. Canonical [`Error::RolloverLimitExceeded`] (97).
+    #[allow(non_upper_case_globals)]
+    pub const ROLLOVER_LIMIT_EXCEEDED: Error = Error::RolloverLimitExceeded;
 
     /// BUDGET_EXCEEDED (Issue #455): named constant for [`Error::BudgetLimitExceeded`] (49).
     #[allow(non_upper_case_globals)]
@@ -820,6 +830,9 @@ pub enum BudgetError {
     /// one transition (Issue #447). Mirrors [`Error::BudgetRolloverExceeded`]
     /// (96) exactly; 96 is the next free slot after the escrow continuation band.
     BudgetRolloverExceeded = 96,
+    /// ROLLOVER_LIMIT_EXCEEDED: unused allocations exceed maximum cumulative pool
+    /// limits during an epoch transition (Issue #640).
+    RolloverLimitExceeded = 97,
 }
 
 impl BudgetError {
@@ -827,7 +840,7 @@ impl BudgetError {
     /// declares them. The audit walks this list, so a variant added to (or
     /// removed from) the enum without a matching entry fails
     /// `budget_error_table_is_frozen`.
-    pub const ALL: [BudgetError; 16] = [
+    pub const ALL: [BudgetError; 17] = [
         BudgetError::NotFound,
         BudgetError::Unauthorized,
         BudgetError::InvalidInput,
@@ -844,6 +857,7 @@ impl BudgetError {
         BudgetError::BudgetOverflow,
         BudgetError::BudgetLimitExceeded,
         BudgetError::BudgetRolloverExceeded,
+        BudgetError::RolloverLimitExceeded,
     ];
 
     /// The `u32` code this variant carries on the wire, identical to the value
@@ -875,6 +889,7 @@ impl BudgetError {
             BudgetError::BudgetOverflow => "BUDGET_OVERFLOW",
             BudgetError::BudgetLimitExceeded => "BUDGET_LIMIT_EXCEEDED",
             BudgetError::BudgetRolloverExceeded => "BUDGET_ROLLOVER_EXCEEDED",
+            BudgetError::RolloverLimitExceeded => "ROLLOVER_LIMIT_EXCEEDED",
         }
     }
 
@@ -908,6 +923,11 @@ impl BudgetError {
     #[allow(non_upper_case_globals)]
     pub const BUDGET_ROLLOVER_EXCEEDED: BudgetError = BudgetError::BudgetRolloverExceeded;
 
+    /// ROLLOVER_LIMIT_EXCEEDED (Issue #640): explicit name for
+    /// [`BudgetError::RolloverLimitExceeded`].
+    #[allow(non_upper_case_globals)]
+    pub const ROLLOVER_LIMIT_EXCEEDED: BudgetError = BudgetError::RolloverLimitExceeded;
+
     /// BUDGET_EXCEEDED (Issue #455): named constant for [`BudgetError::BudgetLimitExceeded`].
     #[allow(non_upper_case_globals)]
     pub const BUDGET_EXCEEDED: BudgetError = BudgetError::BudgetLimitExceeded;
@@ -926,8 +946,8 @@ impl BudgetError {
 /// declaration order. Kept as a literal so a renumber or a reissued slot is
 /// caught by `budget_error_codes_are_frozen_and_unique` rather than passing
 /// silently.
-pub const BUDGET_ERROR_CODES: [u32; 16] =
-    [1, 3, 4, 11, 12, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 96];
+pub const BUDGET_ERROR_CODES: [u32; 17] =
+    [1, 3, 4, 11, 12, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 96, 97];
 
 impl From<Error> for BudgetError {
     fn from(error: Error) -> Self {
@@ -947,6 +967,7 @@ impl From<Error> for BudgetError {
             Error::BudgetOverflow => Self::BudgetOverflow,
             Error::BudgetLimitExceeded => Self::BudgetLimitExceeded,
             Error::BudgetRolloverExceeded => Self::BudgetRolloverExceeded,
+            Error::RolloverLimitExceeded => Self::RolloverLimitExceeded,
             Error::InvalidState => Self::InvalidInput,
             _ => Self::InvalidInput,
         }
@@ -971,6 +992,7 @@ impl From<BudgetError> for Error {
             BudgetError::BudgetOverflow => Self::BudgetOverflow,
             BudgetError::BudgetLimitExceeded => Self::BudgetLimitExceeded,
             BudgetError::BudgetRolloverExceeded => Self::BudgetRolloverExceeded,
+            BudgetError::RolloverLimitExceeded => Self::RolloverLimitExceeded,
         }
     }
 }
