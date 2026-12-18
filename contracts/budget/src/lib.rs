@@ -1159,11 +1159,7 @@ impl BudgetContract {
         if env.ledger().timestamp() < budget.window_start {
             return Ok(0);
         }
-        let capacity = if asset_budget.rollover_enabled {
-            safe_add(asset_budget.limit, asset_budget.rollover_credit)?
-        } else {
-            asset_budget.limit
-        };
+        let capacity = Self::asset_capacity(&asset_budget)?;
         safe_sub(capacity, asset_budget.spent)
     }
 

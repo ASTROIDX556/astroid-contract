@@ -297,7 +297,6 @@ pub enum Error {
     /// THRESHOLD_EXCEEDED: the configured threshold exceeds the total weight of
     /// the current signer set, making it impossible to reach quorum.
     ThresholdExceeded = 70,
-    // 71-79: Proposal errors
     /// Accumulated approval weight is below the configured threshold.
     InsufficientWeight = 90,
     /// A timelocked action was executed before its delay elapsed. Reported by
@@ -316,6 +315,10 @@ pub enum Error {
     /// DUPLICATE_SIGNER: an attempt was made to add a signer that already
     /// exists in the signer set. Each address may appear only once.
     DuplicateSigner = 93,
+    /// A duplicate vote was submitted by the same approver for the same proposal.
+    DuplicateVote = 97,
+    /// The proposal has expired and can no longer accept votes or execute.
+    ProposalExpiredError = 98,
     /// QUORUM_NOT_MET: the distinct, currently registered signers behind a
     /// vote carry less than the configured approval weight. Distinct from
     /// [`Error::ThresholdNotMet`] (an approval-count bar) and
@@ -491,6 +494,8 @@ impl Error {
         Error::UnauthorizedModification,
         Error::DuplicateSigner,
         Error::QuorumNotMet,
+        Error::DuplicateVote,
+        Error::ProposalExpiredError,
         // --- Proposal (71-79) ---
         Error::ProposalExpired,
         Error::InvalidProposalState,
@@ -611,6 +616,8 @@ impl Error {
             Error::UnauthorizedModification => "UNAUTHORIZED_MODIFICATION",
             Error::DuplicateSigner => "DUPLICATE_SIGNER",
             Error::QuorumNotMet => "QUORUM_NOT_MET",
+            Error::DuplicateVote => "DUPLICATE_VOTE",
+            Error::ProposalExpiredError => "PROPOSAL_EXPIRED_ERROR",
             // --- Proposal (71-79) ---
             Error::ProposalExpired => "PROPOSAL_EXPIRED",
             Error::InvalidProposalState => "INVALID_PROPOSAL_STATE",
