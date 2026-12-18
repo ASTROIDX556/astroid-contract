@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Policy Contract
 //!
 //! Verifies that a proposed transfer complies with the ACTIVE policy
@@ -857,6 +858,10 @@ enum DataKey {
     /// Per-(policy, agent) cumulative spend in the current UTC day
     /// (Issue #471).
     AgentDailySpend(String, Address),
+    /// Per-(policy, agent) velocity limit configuration: (policy_id, agent) -> PolicyVelocityLimit
+    PolicyVelocityLimit(String, Address),
+    /// Per-(policy, agent) velocity spend history: (policy_id, agent, timestamp) -> i128
+    PolicyVelocitySpend(String, Address, u64),
 }
 
 /// A per-asset spending allowance attached to a policy.
@@ -946,6 +951,14 @@ fn day_start_of(now: u64) -> u64 {
     now - now % SECONDS_PER_DAY
 }
 
+/// Configuration for velocity rate-limiting.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyVelocityLimit {
+    pub window_seconds: u64,
+    pub max_amount: i128,
+}
+
 /// Roll `record` onto the window containing `now`. A record from an earlier
 /// day resets to zero; a record from the current day (or, defensively, a later
 /// one) is kept as-is so recorded spend is never silently discarded.
@@ -976,6 +989,7 @@ impl PolicyContract {
     /// The `rule_combination_strategy` determines how multiple policy rules are combined
     /// (All by default for backward compatibility).
     #[allow(clippy::too_many_arguments)]
+    #[allow(unused_variables)]
     pub fn register_policy(
         env: Env,
         owner: Address,
@@ -1026,6 +1040,104 @@ impl PolicyContract {
             symbol_short!("registd"),
             policy_id,
         );
+        Ok(())
+    }
+
+    pub fn set_velocity_limit(
+        env: Env,
+        caller: Address,
+        policy_id: String,
+        agent: Address,
+        window_seconds: u64,
+        max_amount: i128,
+    ) -> Result<(), Error> {
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        require_non_negative_amount(max_amount)?;
+        let limit = PolicyVelocityLimit {
+            window_seconds,
+            max_amount,
+        };
+        env.storage().persistent().set(
+            &DataKey::PolicyVelocityLimit(policy_id.clone(), agent.clone()),
+            &limit,
+        );
+        Ok(())
+    }
+
+    pub fn check_velocity_limit(
+        env: Env,
+        policy_id: String,
+        agent: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        require_positive_amount(amount)?;
+        let limit: PolicyVelocityLimit =
+            match env
+                .storage()
+                .persistent()
+                .get(&DataKey::PolicyVelocityLimit(
+                    policy_id.clone(),
+                    agent.clone(),
+                )) {
+                Some(l) => l,
+                None => return Ok(()),
+            };
+        if limit.window_seconds == 0 || limit.max_amount == 0 {
+            return Ok(());
+        }
+        let now = env.ledger().timestamp();
+        let window_start = now.saturating_sub(limit.window_seconds);
+
+        let mut total_spent: i128 = 0;
+        let mut t = now;
+        while t > window_start {
+            if let Some(amt) =
+                env.storage()
+                    .persistent()
+                    .get::<_, i128>(&DataKey::PolicyVelocitySpend(
+                        policy_id.clone(),
+                        agent.clone(),
+                        t,
+                    ))
+            {
+                total_spent = checked_add(total_spent, amt)?;
+            }
+            if t == 0 {
+                break;
+            }
+            t -= 1;
+        }
+
+        let projected = checked_add(total_spent, amount)?;
+        if projected > limit.max_amount {
+            events::publish(
+                &env,
+                ContractEvent::PolicyVelocityExceeded {
+                    policy_id: policy_id.clone(),
+                    agent: agent.clone(),
+                    amount,
+                    limit: limit.max_amount,
+                    window_seconds: limit.window_seconds,
+                },
+            );
+            return Err(Error::PolicyDenied);
+        }
+        Ok(())
+    }
+
+    pub fn try_record_velocity_spend(
+        env: Env,
+        caller: Address,
+        policy_id: String,
+        agent: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        Self::try_check_velocity_limit(env.clone(), policy_id.clone(), agent.clone(), amount)?;
+        let now = env.ledger().timestamp();
+        let key = DataKey::PolicyVelocitySpend(policy_id.clone(), agent.clone(), now);
+        let existing: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let updated = checked_add(existing, amount)?;
+        env.storage().persistent().set(&key, &updated);
         Ok(())
     }
 
