@@ -164,6 +164,7 @@
 //! `initialize` also stores the mandatory per-proposal timelock.
 
 mod timelock;
+pub mod policy_validation;
 
 use astroid_interfaces::{MultisigClient, ProposalInterface, UpgradeableInterface};
 // The lifecycle vocabulary lives in the interfaces crate so the multisig, the
