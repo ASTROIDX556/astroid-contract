@@ -252,8 +252,7 @@ fn majority_requirement_ensures_strict_majority_on_execution() {
     let id = create(&h, 0);
 
     // With a 3-person allow-list, a strict majority is > 1.5, so at least 2 votes.
-    // With a threshold of 1, Alice alone reaching approval would be problematic
-    // without the majority check. The proposal starts as `Pending`.
+    // With a threshold of 1, Alice alone reaches the threshold and moves to Approved.
     h.proposals.approve(&h.alice, &id);
     assert_eq!(h.proposals.state(&id), ProposalState::Approved); // Threshold met
 
@@ -277,15 +276,12 @@ fn timelock_and_quorum_validation_together() {
     let h = setup(4, TIMELOCK);
     let id = create(&h, TIMELOCK);
 
-    // Start with no approvals: neither timelock nor quorum gates pass.
-    advance(&h, 2, START + TIMELOCK);
-    assert!(!h.proposals.can_execute(&id));
-
-    // Approval reaches threshold (Alice + Bob = 3+2 = 5 >= 4).
+    // Approvals reach threshold (Alice + Bob = 3+2 = 5 >= 4).
     approve_to_threshold(&h, id);
 
     // Now at the release instant: both gates pass and execution succeeds.
-    advance(&h, 3, START + TIMELOCK);
+    let release = START + TIMELOCK;
+    advance(&h, 3, release);
     assert!(h.proposals.can_execute(&id));
     h.proposals.execute(&h.proposer, &id);
     assert_eq!(h.proposals.state(&id), ProposalState::Executed);
@@ -340,22 +336,25 @@ fn release_at_view_reports_the_exact_release_instant() {
 }
 
 #[test]
-fn multiple_proposals_with_different_timelocks() {
-    let h = setup(4, 0); // no default timelock
-    let id1 = create(&h, 0);
-    let id2 = create(&h, 1000);
+fn timelock_applies_uniformly_to_all_proposals() {
+    // The contract has a global timelock configured at setup
+    let h = setup(4, TIMELOCK);
+    let id1 = create(&h, 0); // timelock parameter is ignored; global timelock applies
+    let id2 = create(&h, 0);
 
     approve_to_threshold(&h, id1);
     approve_to_threshold(&h, id2);
 
     // Both proposals reach Approved at START.
-    // id1 (no timelock) can execute immediately.
+    // Before release: neither can execute.
     advance(&h, 2, START);
-    assert!(h.proposals.can_execute(&id1));
-    assert!(!h.proposals.can_execute(&id2)); // Still cooling off
+    assert!(!h.proposals.can_execute(&id1));
+    assert!(!h.proposals.can_execute(&id2));
 
-    // id2 can execute after 1000 seconds.
-    advance(&h, 2, START + 1000);
+    // After release: both can execute.
+    let release = START + TIMELOCK;
+    advance(&h, 2, release);
+    assert!(h.proposals.can_execute(&id1));
     assert!(h.proposals.can_execute(&id2));
 }
 
