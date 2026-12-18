@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Wallet Contract
 //!
 //! Programmable, stateful custody wallets for AI agents. The contract is the
@@ -814,7 +815,14 @@ impl WalletContract {
             Self::unlock(&env);
             return Err(e);
         }
-        events::transfer_executed(&env, &env.current_contract_address(), &to, &asset, amount);
+        events::emit_wallet_transfer(
+            &env,
+            wallet_id,
+            &env.current_contract_address(),
+            &to,
+            &asset,
+            amount,
+        );
         Self::unlock(&env);
         Ok(())
     }
