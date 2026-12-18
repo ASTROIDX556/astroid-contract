@@ -18,6 +18,7 @@ jobs:
   malware-scan:
     name: malware-scan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code under test
         uses: actions/checkout@v4
@@ -190,3 +191,23 @@ jobs:
           targets: wasm32v1-none
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --exclude astroid-integration-tests --workspace -- -D warnings
+
+  # Branch protection on main requires a check called "clamav", a name left over
+  # from an earlier version of this workflow. Without a job reporting it, GitHub
+  # waits forever and no PR can merge. It passes only if malware-scan (which runs ClamAV) passed; failed, skipped
+  # and cancelled all count as failure.
+  clamav:
+    name: clamav
+    needs: [malware-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every result to be success
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::Upstream job finished as $r, not success."; exit 1; }
+          done
