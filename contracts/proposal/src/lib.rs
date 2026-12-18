@@ -626,7 +626,7 @@ impl ProposalContract {
         }
         let akey = DataKey::Approval(id, caller.clone());
         if env.storage().persistent().get(&akey).unwrap_or(false) {
-            return Err(Error::AlreadySigned);
+            return Err(Error::DuplicateVote);
         }
         let multisig_threshold = multisig_client.get_threshold();
         let (previous_approvals, previous_weight) = if proposal.state == ProposalState::Approved {
@@ -643,7 +643,7 @@ impl ProposalContract {
             && previous_weight >= multisig_threshold
             && VoteBars::for_proposal(&proposal).met_by(previous_approvals)
         {
-            return Err(Error::InvalidProposalState);
+            return Err(Error::DuplicateVote);
         }
         env.storage().persistent().set(&akey, &true);
         // Issue #537 — a vote must live as long as the proposal it backs: an
@@ -910,7 +910,7 @@ impl ProposalContract {
             return Err(Error::ProposalDefeated);
         }
         if proposal.is_expired(&env) {
-            return Err(Error::ProposalExpired);
+            return Err(Error::ProposalExpiredError);
         }
         if Self::expire_if_due(&env, id, &mut proposal)? {
             return Ok(());
