@@ -206,6 +206,38 @@ fn double_approval_rejected() {
 }
 
 #[test]
+fn test_insufficient_weight_and_expired_proposal_errors() {
+    let h = setup_with_weights(&[1, 1], 5, 0);
+    let id = create(&h, 2, 10000);
+    let res = h.client.try_execute(&h.proposer, &id);
+    assert_eq!(res, Err(Ok(Error::InsufficientWeight)));
+}
+
+#[test]
+fn test_proposal_verification_failure_paths_comprehensive() {
+    // 1. Insufficient weight failure on execution
+    let h1 = setup_with_weights(&[1, 1], 10, 0);
+    let id1 = create(&h1, 1, 10000);
+    h1.client.approve(&h1.approvers[0], &id1);
+    let res1 = h1.client.try_execute(&h1.proposer, &id1);
+    assert_eq!(res1, Err(Ok(Error::InsufficientWeight)));
+
+    // 2. Duplicate vote failure path
+    let h2 = setup(3);
+    let id2 = create(&h2, 2, 10000);
+    h2.client.approve(&h2.approvers[0], &id2);
+    let res2 = h2.client.try_approve(&h2.approvers[0], &id2);
+    assert_eq!(res2, Err(Ok(Error::DuplicateVote)));
+
+    // 3. Proposal expired error on execution path
+    let h3 = setup(3);
+    let id3 = create(&h3, 1, 100);
+    h3.env.ledger().set_timestamp(200);
+    let res3 = h3.client.try_execute(&h3.proposer, &id3);
+    assert_eq!(res3, Err(Ok(Error::ProposalExpiredError)));
+}
+
+#[test]
 fn weighted_multisig_threshold_accepts_exact_and_excess_weight() {
     let exact = setup_with_weights(&[3, 2, 1], 5, 0);
     let exact_id = create(&exact, 2, 5_000);

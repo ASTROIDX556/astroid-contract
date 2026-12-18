@@ -44,6 +44,43 @@ fn setup_unapproved(funded_a: i128, funded_b: i128) -> Harness<'static> {
     let client = EscrowContractClient::new(&env, &id);
     let admin = Address::generate(&env);
     client.initialize(&admin);
+}
+
+#[test]
+fn test_math_overflow_and_boundary_guards() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let escrow_id = env.register_contract(None, EscrowContract);
+    let client = EscrowContractClient::new(&env, &escrow_id);
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let asset = env.register_stellar_asset_contract_v2(sender.clone()).address();
+    client.approve_token(&admin, &asset);
+
+    let assets: Vec<AssetAmount> = vec![
+        &env,
+        AssetAmount {
+            asset: asset.clone(),
+            amount: i128::MAX,
+        },
+    ];
+
+    let res = client.try_create(
+        &sender,
+        &recipient,
+        &arbiter,
+        &assets,
+        &(env.ledger().timestamp() + 1000),
+        &0,
+        &String::from_str(&env, "overflow"),
+        &Vec::new(&env),
+        &0,
+    );
+    assert!(res.is_err());
 
     let token_admin_a = Address::generate(&env);
     let asset_a = env
