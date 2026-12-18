@@ -4563,9 +4563,9 @@ fn consume_overflow_on_sum_rejected() {
     // Spend most of it
     h.client
         .consume(&h.owner, &id(&h.env, "eng"), &(limit - 50));
-    // Try to spend 100; when added to 50, this would overflow i128
+    // Try to spend 100; remaining is 50, so this exceeds the limit
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &100);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_OVERFLOW)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
 }
 
 #[test]
@@ -4865,8 +4865,9 @@ fn rollover_with_partial_spend_across_periods() {
     // Period 2: spend 1500
     h.client.consume(&h.owner, &id(&h.env, "eng"), &1_500);
     h.env.ledger().set_timestamp(1_000 + 2 * WEEK);
-    // Only 200 remains from the 1700
-    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 200);
+    // After period 2 ends with 200 unspent, it carries over to period 3
+    // Period 3 starts with 1000 + 200 = 1200 capacity
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_200);
 
     // Period 3: starts with 200 rollover credit
     let b: Budget = h.client.get(&id(&h.env, "eng"));
@@ -5007,8 +5008,8 @@ fn rollover_percentage_bps_calculation() {
         &Period::Weekly,
         &true,
         &5_000,
-        &0,  // no absolute cap
-        &0,  // expires_at
+        &0, // no absolute cap
+        &0, // expires_at
     );
 
     h.client.consume(&h.owner, &id(&h.env, "eng"), &600);

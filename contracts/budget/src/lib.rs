@@ -1133,7 +1133,15 @@ impl BudgetContract {
     }
     // --- views ---
     pub fn get(env: Env, budget_id: String) -> Result<Budget, Error> {
-        Self::load(&env, &budget_id)
+        let mut budget = Self::load(&env, &budget_id)?;
+        if env.ledger().timestamp() < budget.window_start {
+            return Ok(budget);
+        }
+        // Settle any due window transition so the returned budget reflects the
+        // current period, then persist the updated state.
+        Self::window_transition(&env, &mut budget, &budget_id, false)?;
+        Self::store(&env, &budget_id, &budget);
+        Ok(budget)
     }
 
     /// Read a per-asset limit, settling any due window reset first so the
@@ -1262,13 +1270,11 @@ impl BudgetContract {
         }
         Ok(budget)
     }
-    /// Limits and rollover caps are non-negative (0 is a valid, closed budget).
+    /// Limits and rollover caps are strictly positive (0 is not allowed).
     ///
-    /// Delegates to the shared guard so "non-negative" means the same thing
-    /// here as in the policy contract, and so both return [`Error::InvalidAmount`]
-    /// for the same input.
+    /// Rejects zero and negative amounts with [`Error::InvalidAmount`].
     fn require_valid_limit(limit: i128) -> Result<(), Error> {
-        require_non_negative_amount(limit)
+        require_positive_amount(limit)
     }
     /// Archiving is terminal: no administrative change may revive a budget.
     fn require_not_archived(budget: &Budget) -> Result<(), Error> {
@@ -1453,11 +1459,16 @@ impl BudgetContract {
             // with `allow_deficit` is handled by the deficit arm above.)
             let unspent = if leftover > 0 { leftover } else { 0 };
             let cap = Self::effective_rollover_cap(budget)?;
-            // The carry is the `rollover_bps` percentage of the unspent
-            // remainder, clamped to the effective cap in the same step by the
-            // shared calculation (mirroring `window_transition`).
-            let mut credit = calculate_budget_rollover(unspent, budget.rollover_bps, cap)?;
+            let mut credit = if periods == 1 {
+                // Single period transition: carry unspent from current period
+                calculate_budget_rollover(unspent, budget.rollover_bps, cap)?
+            } else {
+                // Multi-period transition: only accumulate from idle periods,
+                // not the current period's unspent (which is part of fresh allocation)
+                0i128
+            };
             if periods > 1 {
+                // Accumulate one full base limit for each idle period
                 let idle = safe_sub(periods, 1)?;
                 credit = Self::accrue_idle_periods(credit, budget, idle)?;
                 credit = Self::apply_cap(credit, cap);
