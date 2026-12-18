@@ -989,6 +989,7 @@ impl PolicyContract {
     /// The `rule_combination_strategy` determines how multiple policy rules are combined
     /// (All by default for backward compatibility).
     #[allow(clippy::too_many_arguments)]
+    #[allow(unused_variables)]
     pub fn register_policy(
         env: Env,
         owner: Address,
