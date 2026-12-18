@@ -1064,7 +1064,7 @@ impl PolicyContract {
         Ok(())
     }
 
-    pub fn try_check_velocity_limit(
+    pub fn check_velocity_limit(
         env: Env,
         policy_id: String,
         agent: Address,
