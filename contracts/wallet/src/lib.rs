@@ -814,7 +814,14 @@ impl WalletContract {
             Self::unlock(&env);
             return Err(e);
         }
-        events::transfer_executed(&env, &env.current_contract_address(), &to, &asset, amount);
+        events::emit_wallet_transfer(
+            &env,
+            wallet_id,
+            &env.current_contract_address(),
+            &to,
+            &asset,
+            amount,
+        );
         Self::unlock(&env);
         Ok(())
     }
