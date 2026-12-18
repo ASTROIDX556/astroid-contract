@@ -10,7 +10,7 @@ use soroban_sdk::{vec, Address, Env, String, Vec};
 struct FlowHarness {
     env: Env,
     multisig_client: MultiSigContractClient<'static>,
-    proposal_client: ProposalContractClient<'static>
+    proposal_client: ProposalContractClient<'static>,
     proposer: Address,
     signers: Vec<Address>,
 }
