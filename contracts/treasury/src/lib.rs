@@ -865,7 +865,6 @@ impl TreasuryContract {
         Self::store_asset_balance(&env, &asset, balance);
         Self::invalidate_cached_balance(&env, &asset);
         events::treasury_deposited(&env, &t.org, &from, &asset, received, balance);
-        events::emit_treasury_allocation(&env, &t.org, &from, &asset, received);
         Self::unlock(&env);
         Ok(())
     }
