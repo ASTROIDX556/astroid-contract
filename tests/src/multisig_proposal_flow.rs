@@ -83,7 +83,8 @@ fn test_multisig_proposal_complete_lifecycle() {
     let s1 = h.signers.get(1).unwrap();
 
     h.proposal_client.approve(&s0, &proposal_id);
-    assert_eq!(h.proposal_client.state(&proposal_id), ProposalState::Pending);
+    let state_after_s0 = h.proposal_client.state(&proposal_id);
+    assert_eq!(state_after_s0, ProposalState::Pending);
 
     let approvals = h.proposal_client.approve(&s1, &proposal_id);
     assert_eq!(approvals, 2);
