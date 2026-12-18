@@ -596,13 +596,6 @@ impl BudgetContract {
         if !rollover_enabled {
             budget.rollover_credit = 0;
         } else if budget.rollover_credit > 0 {
-            // Clamp the accrued credit to the *effective* (absolute ∩
-            // percentage) ceiling the new policy implies, so an already
-            // over-limit credit cannot outlive a tightening. A zero credit has
-            // nothing to clamp, and skipping the computation there keeps
-            // configuration deterministic even on limits whose percentage cap
-            // itself cannot be represented (it then surfaces where the cap is
-            // applied, at the transition).
             budget.rollover_credit = Self::apply_cap(
                 budget.rollover_credit,
                 Self::effective_rollover_cap(&budget)?,
@@ -1322,12 +1315,15 @@ impl BudgetContract {
         }
     }
 
-    /// Clamp an accumulated rollover credit to its cap (0 = uncapped).
-    fn apply_cap(credit: i128, cap: i128) -> i128 {
-        if cap != 0 && credit > cap {
-            cap
+    /// Clamp an accumulated rollover credit to its cap (0 = uncapped) with deterministic bounds validation.
+    fn apply_cap(credit: i128, cap: i128) -> Result<i128, BudgetError> {
+        if cap != 0 {
+            if credit > cap {
+                return Err(BudgetError::RolloverLimitExceeded);
+            }
+            Ok(astroid_shared::math::checked_min(credit, cap)?)
         } else {
-            credit
+            Ok(credit)
         }
     }
 

@@ -356,6 +356,8 @@ struct RuleEvaluationContext {
     recipient_blacklisted: Option<bool>,
     merchant_blacklisted: Option<bool>,
     recipient_whitelisted: Option<bool>,
+    asset_whitelisted: Option<bool>,
+    allowance_permits: Option<bool>,
 }
 
 impl RuleEvaluationContext {
@@ -475,16 +477,30 @@ fn evaluate_node(
         RuleOp::RecipientWhitelisted => {
             leaf(context.recipient_whitelisted(env, policy_id, &payload.recipient))
         }
-        RuleOp::AssetWhitelisted => leaf(env.storage().persistent().has(&DataKey::AssetWhitelist(
-            policy_id.clone(),
-            payload.asset.clone(),
-        ))),
-        RuleOp::WithinAllowance => leaf(allowance_permits(
-            env,
-            policy_id,
-            &payload.asset,
-            payload.amount,
-        )?),
+        RuleOp::AssetWhitelisted => {
+            if let Some(listed) = context.asset_whitelisted {
+                return leaf(listed);
+            }
+            let listed = env.storage().persistent().has(&DataKey::AssetWhitelist(
+                policy_id.clone(),
+                payload.asset.clone(),
+            ));
+            context.asset_whitelisted = Some(listed);
+            leaf(listed)
+        }
+        RuleOp::WithinAllowance => {
+            if let Some(permits) = context.allowance_permits {
+                return leaf(permits);
+            }
+            let permits = allowance_permits(
+                env,
+                policy_id,
+                &payload.asset,
+                payload.amount,
+            )?;
+            context.allowance_permits = Some(permits);
+            leaf(permits)
+        }
         RuleOp::And | RuleOp::Or => {
             if node.children_start >= node.children_end {
                 return Err(Error::InvalidInput);
@@ -1029,6 +1045,11 @@ impl PolicyContract {
         Ok(())
     }
 
+    /// Helper to verify that the caller is the owner of the policy.
+    fn require_admin_or_wallet(env: &Env, caller: &Address, policy_id: &String) -> Result<(), Error> {
+        Self::require_policy_owner(env, caller, policy_id)
+    }
+
     /// Rotate an existing policy hash — e.g. after the backend recomputes it.
     pub fn rotate_policy(
         env: Env,
@@ -1037,7 +1058,7 @@ impl PolicyContract {
         new_hash: BytesN<32>,
         new_max: i128,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         // Issue #448: rotate through the same bound check as creation so a
         // malformed limit cannot be smuggled in through an update.
         require_non_negative_amount(new_max)?;
@@ -1063,7 +1084,7 @@ impl PolicyContract {
         policy_id: String,
         enabled: bool,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let mut policy = Self::load(&env, &policy_id)?;
         policy.enabled = enabled;
         env.storage()
@@ -1089,7 +1110,7 @@ impl PolicyContract {
         policy_id: String,
         strategy: PolicyCombinationStrategy,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let mut policy = Self::load(&env, &policy_id)?;
         policy.rule_combination_strategy = strategy;
         env.storage()
@@ -1127,7 +1148,7 @@ impl PolicyContract {
         end_time: u64,
         window_days: u64,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         // A non-zero day must be able to contain both bounds, otherwise the
         // `now % window_days` arithmetic below would compare times that can
         // never occur. The month cap keeps a mistyped value (e.g. ms instead
@@ -1180,7 +1201,7 @@ impl PolicyContract {
         policy_id: String,
         asset: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::AssetWhitelist(policy_id.clone(), asset.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1202,7 +1223,7 @@ impl PolicyContract {
         policy_id: String,
         asset: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::AssetWhitelist(policy_id.clone(), asset.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1226,7 +1247,7 @@ impl PolicyContract {
         policy_id: String,
         asset: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::AssetBlacklist(policy_id.clone(), asset.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1248,7 +1269,7 @@ impl PolicyContract {
         policy_id: String,
         asset: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::AssetBlacklist(policy_id.clone(), asset.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1279,7 +1300,7 @@ impl PolicyContract {
         policy_id: String,
         enabled: bool,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::AssetWhitelistEnabled(policy_id.clone());
         env.storage().persistent().set(&key, &enabled);
         // Issue #222 — same schema as `set_recipient_whitelist_enabled`'s
@@ -1328,7 +1349,7 @@ impl PolicyContract {
         policy_id: String,
         address: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1350,7 +1371,7 @@ impl PolicyContract {
         policy_id: String,
         address: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1372,7 +1393,7 @@ impl PolicyContract {
         policy_id: String,
         merchant_address: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::MerchantBlacklist(merchant_address.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1394,7 +1415,7 @@ impl PolicyContract {
         policy_id: String,
         merchant_address: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::MerchantBlacklist(merchant_address.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1416,7 +1437,7 @@ impl PolicyContract {
         policy_id: String,
         category: String,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         require_non_empty(&category)?;
         let key = DataKey::CategoryBlacklist(category.clone());
         if env.storage().persistent().has(&key) {
@@ -1439,7 +1460,7 @@ impl PolicyContract {
         policy_id: String,
         category: String,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::CategoryBlacklist(category.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1463,7 +1484,7 @@ impl PolicyContract {
         policy_id: String,
         address: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1485,7 +1506,7 @@ impl PolicyContract {
         policy_id: String,
         address: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1515,7 +1536,7 @@ impl PolicyContract {
         policy_id: String,
         enabled: bool,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         env.storage().persistent().set(
             &DataKey::RecipientWhitelistEnabled(policy_id.clone()),
             &enabled,
@@ -1539,7 +1560,7 @@ impl PolicyContract {
         policy_id: String,
         recipient: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::RecipientWhitelist(policy_id.clone(), recipient.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1579,7 +1600,7 @@ impl PolicyContract {
         policy_id: String,
         recipients: Vec<Address>,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         validate_whitelist_batch(&recipients)?;
 
         // Existing members are checked up front so an already-listed address
@@ -1627,7 +1648,7 @@ impl PolicyContract {
         policy_id: String,
         recipient: Address,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
         let key = DataKey::RecipientWhitelist(policy_id.clone(), recipient.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
