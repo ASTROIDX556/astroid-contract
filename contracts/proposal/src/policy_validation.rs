@@ -119,7 +119,11 @@ pub fn validate_execution_policy(
 ///
 /// Matching the entrypoint order means a client can interpret the error code
 /// as the specific gate that failed, without needing to query additional state.
-pub fn require_execution_policy_met(env: &Env, proposal: &Proposal, delay: u64) -> Result<(), Error> {
+pub fn require_execution_policy_met(
+    env: &Env,
+    proposal: &Proposal,
+    delay: u64,
+) -> Result<(), Error> {
     // Time-lock must have elapsed
     require_timelock_elapsed(env, proposal, delay)?;
 
@@ -146,40 +150,48 @@ mod tests {
         assert!(ready.ready);
 
         // Any failing gate makes ready false
-        assert!(!ValidationResult {
-            timelock_expired: false,
-            threshold_met: true,
-            quorum_met: true,
-            majority_met: true,
-            ready: false,
-        }
-        .ready);
+        assert!(
+            !ValidationResult {
+                timelock_expired: false,
+                threshold_met: true,
+                quorum_met: true,
+                majority_met: true,
+                ready: false,
+            }
+            .ready
+        );
 
-        assert!(!ValidationResult {
-            timelock_expired: true,
-            threshold_met: false,
-            quorum_met: true,
-            majority_met: true,
-            ready: false,
-        }
-        .ready);
+        assert!(
+            !ValidationResult {
+                timelock_expired: true,
+                threshold_met: false,
+                quorum_met: true,
+                majority_met: true,
+                ready: false,
+            }
+            .ready
+        );
 
-        assert!(!ValidationResult {
-            timelock_expired: true,
-            threshold_met: true,
-            quorum_met: false,
-            majority_met: true,
-            ready: false,
-        }
-        .ready);
+        assert!(
+            !ValidationResult {
+                timelock_expired: true,
+                threshold_met: true,
+                quorum_met: false,
+                majority_met: true,
+                ready: false,
+            }
+            .ready
+        );
 
-        assert!(!ValidationResult {
-            timelock_expired: true,
-            threshold_met: true,
-            quorum_met: true,
-            majority_met: false,
-            ready: false,
-        }
-        .ready);
+        assert!(
+            !ValidationResult {
+                timelock_expired: true,
+                threshold_met: true,
+                quorum_met: true,
+                majority_met: false,
+                ready: false,
+            }
+            .ready
+        );
     }
 }
