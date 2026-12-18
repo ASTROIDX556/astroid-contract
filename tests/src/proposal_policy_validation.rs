@@ -35,6 +35,7 @@ struct Harness {
     bob: Address,
     /// Weight 1; alone insufficient.
     carol: Address,
+    contract: Address,
 }
 
 /// Deploy a 3/2/1-weighted multisig with `multisig_threshold`, and a proposal
@@ -87,11 +88,12 @@ fn setup(multisig_threshold: u32, proposal_timelock: u64) -> Harness {
         alice,
         bob,
         carol,
+        contract: contract_id,
     }
 }
 
 /// Create a proposal escrowed behind a two-of-three approval threshold.
-fn create(h: &Harness, timelock: u64) -> u64 {
+fn create(h: &Harness, _timelock: u64) -> u64 {
     let mut approvers = Vec::new(&h.env);
     approvers.push_back(h.alice.clone());
     approvers.push_back(h.bob.clone());
@@ -147,7 +149,7 @@ fn timelock_blocks_execution_before_delay_expires() {
     let id = create(&h, TIMELOCK);
 
     // Deposit is held by the contract from creation onwards.
-    assert_eq!(balance(&h, &h.proposals.address()), DEPOSIT);
+    assert_eq!(balance(&h, &h.contract), DEPOSIT);
     assert_eq!(balance(&h, &h.proposer), 100_000 - DEPOSIT);
 
     approve_to_threshold(&h, id);
@@ -163,7 +165,7 @@ fn timelock_blocks_execution_before_delay_expires() {
         Err(Ok(Error::TimelockNotExpired))
     );
     assert_eq!(h.proposals.state(&id), ProposalState::Approved);
-    assert_eq!(balance(&h, &h.proposals.address()), DEPOSIT);
+    assert_eq!(balance(&h, &h.contract), DEPOSIT);
     assert_eq!(balance(&h, &h.proposer), 100_000 - DEPOSIT);
 }
 
@@ -183,7 +185,7 @@ fn timelock_allows_execution_at_exact_release_instant() {
 
     assert_eq!(h.proposals.state(&id), ProposalState::Executed);
     assert_eq!(balance(&h, &h.proposer), 100_000);
-    assert_eq!(balance(&h, &h.proposals.address()), 0);
+    assert_eq!(balance(&h, &h.contract), 0);
 }
 
 #[test]
@@ -321,18 +323,18 @@ fn release_at_view_reports_the_exact_release_instant() {
     approve_to_threshold(&h, id);
 
     // The release_at view should report START + TIMELOCK.
-    let release = h.proposals.release_at(&id).unwrap();
+    let release = h.proposals.release_at(&id);
     assert_eq!(release, START + TIMELOCK);
 
     // At that instant, the timelock_status view shows released = true.
     advance(&h, 2, release);
-    let status = h.proposals.timelock_status(&id).unwrap();
+    let status = h.proposals.timelock_status(&id);
     assert!(status.released);
     assert_eq!(status.remaining, 0);
 
     // One second before, remaining should be 1.
     advance(&h, 2, release - 1);
-    let status = h.proposals.timelock_status(&id).unwrap();
+    let status = h.proposals.timelock_status(&id);
     assert!(!status.released);
     assert_eq!(status.remaining, 1);
 }
@@ -364,7 +366,7 @@ fn premature_execution_does_not_change_state_or_move_funds() {
 
     approve_to_threshold(&h, id);
     let release = START + TIMELOCK;
-    let initial_deposit = balance(&h, &h.proposals.address());
+    let initial_deposit = balance(&h, &h.contract);
     let initial_proposer_balance = balance(&h, &h.proposer);
 
     // Attempt execution one second before release.
@@ -376,6 +378,6 @@ fn premature_execution_does_not_change_state_or_move_funds() {
 
     // State and balances unchanged.
     assert_eq!(h.proposals.state(&id), ProposalState::Approved);
-    assert_eq!(balance(&h, &h.proposals.address()), initial_deposit);
+    assert_eq!(balance(&h, &h.contract), initial_deposit);
     assert_eq!(balance(&h, &h.proposer), initial_proposer_balance);
 }
