@@ -1132,7 +1132,7 @@ impl PolicyContract {
         agent: Address,
         amount: i128,
     ) -> Result<(), Error> {
-        Self::try_check_velocity_limit(env.clone(), policy_id.clone(), agent.clone(), amount)?;
+        Self::check_velocity_limit(env.clone(), policy_id.clone(), agent.clone(), amount)?;
         let now = env.ledger().timestamp();
         let key = DataKey::PolicyVelocitySpend(policy_id.clone(), agent.clone(), now);
         let existing: i128 = env.storage().persistent().get(&key).unwrap_or(0);
