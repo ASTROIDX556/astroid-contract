@@ -948,8 +948,9 @@ impl BudgetError {
 /// declaration order. Kept as a literal so a renumber or a reissued slot is
 /// caught by `budget_error_codes_are_frozen_and_unique` rather than passing
 /// silently.
-pub const BUDGET_ERROR_CODES: [u32; 18] =
-    [1, 3, 4, 11, 12, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 96, 97, 98];
+pub const BUDGET_ERROR_CODES: [u32; 18] = [
+    1, 3, 4, 11, 12, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 96, 97, 98,
+];
 
 impl From<Error> for BudgetError {
     fn from(error: Error) -> Self {
