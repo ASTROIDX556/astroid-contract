@@ -92,8 +92,14 @@ fn setup(multisig_threshold: u32, proposal_timelock: u64) -> Harness {
     }
 }
 
-/// Create a proposal escrowed behind a two-of-three approval threshold.
+/// Create a proposal escrowed behind a specified approval threshold.
+/// Defaults to two-of-three approval threshold if threshold is None.
 fn create(h: &Harness, _timelock: u64) -> u64 {
+    create_with_threshold(h, 2)
+}
+
+/// Create a proposal with a specified approval threshold.
+fn create_with_threshold(h: &Harness, threshold: u32) -> u64 {
     let mut approvers = Vec::new(&h.env);
     approvers.push_back(h.alice.clone());
     approvers.push_back(h.bob.clone());
@@ -114,7 +120,7 @@ fn create(h: &Harness, _timelock: u64) -> u64 {
         &String::from_str(&h.env, "policy-1"),
         &approvers,
         &vec![&h.env],
-        &2,
+        &threshold,
         &deposit,
         &ProposalTiming {
             voting_duration: 0,
@@ -249,7 +255,7 @@ fn quorum_validation_blocks_execution_with_insufficient_approvals() {
 #[test]
 fn majority_requirement_ensures_strict_majority_on_execution() {
     let h = setup(1, 0); // threshold 1, but majority check still applies
-    let id = create(&h, 0);
+    let id = create_with_threshold(&h, 1);
 
     // With a 3-person allow-list, a strict majority is > 1.5, so at least 2 votes.
     // With a threshold of 1, Alice alone reaches the threshold and moves to Approved.
