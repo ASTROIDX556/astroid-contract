@@ -1250,6 +1250,25 @@ fn quorum_met_but_majority_missing_blocks_execution() {
 }
 
 #[test]
+fn execute_within_expiration_window_succeeds() {
+    let h = setup(1);
+    let id = create(&h, 1, 2_000);
+    h.client.approve(&h.approvers[0], &id);
+    h.client.execute(&h.proposer, &id);
+    assert_eq!(h.client.state(&id), ProposalState::Executed);
+}
+
+#[test]
+fn execute_after_expiration_window_is_rejected() {
+    let h = setup(1);
+    let id = create(&h, 1, 2_000);
+    h.client.approve(&h.approvers[0], &id);
+    h.env.ledger().set_timestamp(2_001);
+    let res = h.client.try_execute(&h.proposer, &id);
+    assert_eq!(res, Err(Ok(Error::ProposalExpired)));
+}
+
+#[test]
 fn can_execute_view_agrees_with_execute_on_every_vote_bar() {
     // Tie: threshold and quorum met, strict majority missed (2 of 4).
     let tie = setup(4);

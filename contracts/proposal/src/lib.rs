@@ -909,6 +909,9 @@ impl ProposalContract {
         if proposal.state == ProposalState::Defeated {
             return Err(Error::ProposalDefeated);
         }
+        if proposal.expires_at != 0 && (env.ledger().sequence() as u64) > proposal.expires_at {
+            return Err(Error::ProposalExpired);
+        }
         if proposal.is_expired(&env) {
             return Err(Error::ProposalExpired);
         }
