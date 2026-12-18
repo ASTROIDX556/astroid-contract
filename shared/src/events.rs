@@ -82,7 +82,14 @@ pub struct TreasuryAllocationEvent {
     pub timestamp: u64,
 }
 
-pub fn emit_wallet_transfer(env: &Env, wallet_id: u64, from: &Address, to: &Address, asset: &Address, amount: i128) {
+pub fn emit_wallet_transfer(
+    env: &Env,
+    wallet_id: u64,
+    from: &Address,
+    to: &Address,
+    asset: &Address,
+    amount: i128,
+) {
     let timestamp = env.ledger().timestamp();
     env.events().publish(
         (topic::WALLET, symbol_short!("transfer"), wallet_id),
@@ -97,7 +104,13 @@ pub fn emit_wallet_transfer(env: &Env, wallet_id: u64, from: &Address, to: &Addr
     );
 }
 
-pub fn emit_treasury_allocation(env: &Env, org: &String, recipient: &Address, asset: &Address, amount: i128) {
+pub fn emit_treasury_allocation(
+    env: &Env,
+    org: &String,
+    recipient: &Address,
+    asset: &Address,
+    amount: i128,
+) {
     let timestamp = env.ledger().timestamp();
     env.events().publish(
         (topic::TREASURY, symbol_short!("allocate"), org.clone()),
@@ -828,9 +841,17 @@ pub fn publish(env: &Env, event: ContractEvent) {
             env.events()
                 .publish((Symbol::new(env, "PolicyViolation"),), (policy_id, reason));
         }
-        ContractEvent::PolicyVelocityExceeded { policy_id, agent, amount, limit, window_seconds } => {
-            env.events()
-                .publish((Symbol::new(env, "PolicyVelocityExceeded"),), (policy_id, agent, amount, limit, window_seconds));
+        ContractEvent::PolicyVelocityExceeded {
+            policy_id,
+            agent,
+            amount,
+            limit,
+            window_seconds,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyVelocityExceeded"),),
+                (policy_id, agent, amount, limit, window_seconds),
+            );
         }
         ContractEvent::TreasuryFrozen { org } => {
             env.events()
