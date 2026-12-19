@@ -1064,6 +1064,16 @@ impl PolicyContract {
         Ok(())
     }
 
+    pub fn check_velocity(
+        env: Env,
+        policy_id: String,
+        caller: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        let _ = caller;
+        Self::check_velocity_limit(env, policy_id, caller, amount)
+    }
+
     pub fn check_velocity_limit(
         env: Env,
         policy_id: String,
