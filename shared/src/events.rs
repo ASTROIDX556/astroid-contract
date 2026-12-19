@@ -2117,7 +2117,7 @@ where
 }
 
 /// Canonical `BudgetLimitAdjusted` builder for budget limit changes.
-/// 
+///
 /// Emits a structured event whenever a budget's spending limit is modified
 /// (via `set_limit` or `fund`), capturing the old limit, new limit, and
 /// authorizer for external monitoring services and analytics listeners.
