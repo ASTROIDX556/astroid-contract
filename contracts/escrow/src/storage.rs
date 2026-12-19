@@ -255,3 +255,19 @@ pub fn mark_release_approval(env: &Env, id: u64, who: &Address) {
         PERSISTENT_BUMP_AMOUNT,
     );
 }
+
+/// Remove an escrow and its associated storage entries (milestones, release conditions, approvals).
+pub fn remove_escrow(env: &Env, id: u64, participants: &Option<Vec<Address>>) {
+    env.storage().persistent().remove(&DataKey::Escrow(id));
+    env.storage().persistent().remove(&DataKey::Milestones(id));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::ReleaseCondition(id));
+    if let Some(parts) = participants {
+        for participant in parts.iter() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ReleaseApproval(id, participant));
+        }
+    }
+}

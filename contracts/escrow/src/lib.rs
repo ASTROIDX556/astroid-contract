@@ -1233,6 +1233,64 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Release expired escrow state by returning locked funds to the sender / treasury and
+    /// cleaning up associated persistent storage.
+    pub fn refund_expired(env: Env, id: u64) -> Result<(), Error> {
+        let mut escrow = load_escrow(&env, id)?;
+        if !matches!(
+            escrow.state,
+            EscrowState::Funded | EscrowState::Created | EscrowState::Expired
+        ) {
+            return Err(Error::InvalidState);
+        }
+
+        let now = env.ledger().timestamp();
+        let grace_end = Self::grace_end(&escrow)?;
+        if now < grace_end {
+            return Err(Error::GraceActive);
+        }
+        Self::require_refund_window_open(&env, &escrow)?;
+
+        let remaining = checked_sub(escrow.funded_amount, escrow.released_amount)?;
+        escrow.state = EscrowState::Refunded;
+        store_escrow(&env, id, &escrow);
+
+        if remaining > 0 {
+            for a in escrow.assets.iter() {
+                let return_amount =
+                    checked_div(checked_mul(a.amount, remaining)?, escrow.funded_amount)?;
+                if return_amount > 0 {
+                    token::TokenClient::new(&env, &a.asset).transfer(
+                        &env.current_contract_address(),
+                        &escrow.sender,
+                        &return_amount,
+                    );
+                }
+            }
+        }
+
+        let condition = load_release_condition(&env, id);
+        let participants = condition.map(|c| c.participants);
+        storage::remove_escrow(&env, id, &participants);
+
+        events::publish(
+            &env,
+            ContractEvent::EscrowRefunded {
+                escrow_id: id,
+                sender: escrow.sender.clone(),
+                assets: escrow.assets.clone(),
+            },
+        );
+        events::escrow_funds_refunded(&env, id, &escrow.sender, remaining);
+        events::emit(
+            &env,
+            events::topic::ESCROW,
+            symbol_short!("cleanup"),
+            (id, escrow.sender),
+        );
+        Ok()
+    }
+
     pub fn override_release(
         env: Env,
         id: u64,
@@ -2010,7 +2068,6 @@ impl EscrowContract {
             store_escrow(&env, id, &escrow);
         }
 
-        events::escrow_funds_released(&env, id, &escrow.recipient, payout);
         events::emit(
             &env,
             events::topic::ESCROW,
