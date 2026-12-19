@@ -147,10 +147,11 @@ fn a_budget_refusal_reaches_the_caller_as_its_canonical_code() {
         &0,
     );
     budget.consume(&admin, &daily, &1_000);
-    assert_eq!(
-        code_of(budget.try_consume(&admin, &daily, &1)),
-        Error::BUDGET_DAILY_LIMIT_EXCEEDED.code()
-    );
+    let wire = match budget.try_consume(&admin, &daily, &1) {
+        Err(Ok(e)) => soroban_sdk::Error::from(e).get_code(),
+        other => panic!("expected a contract error, got {:?}", other),
+    };
+    assert_eq!(wire, Error::BUDGET_DAILY_LIMIT_EXCEEDED.code());
 
     let total = String::from_str(&env, "total");
     budget.allocate(
@@ -162,10 +163,11 @@ fn a_budget_refusal_reaches_the_caller_as_its_canonical_code() {
         &0,
     );
     budget.consume(&admin, &total, &1_000);
-    assert_eq!(
-        code_of(budget.try_consume(&admin, &total, &1)),
-        Error::BUDGET_TOTAL_EXCEEDED.code()
-    );
+    let wire = match budget.try_consume(&admin, &total, &1) {
+        Err(Ok(e)) => soroban_sdk::Error::from(e).get_code(),
+        other => panic!("expected a contract error, got {:?}", other),
+    };
+    assert_eq!(wire, Error::BUDGET_TOTAL_EXCEEDED.code());
 
     let pending = String::from_str(&env, "pending");
     budget.allocate_scheduled(
@@ -177,10 +179,11 @@ fn a_budget_refusal_reaches_the_caller_as_its_canonical_code() {
         &10_000,
         &0,
     );
-    assert_eq!(
-        code_of(budget.try_consume(&admin, &pending, &1)),
-        Error::BUDGET_NOT_ACTIVE.code()
-    );
+    let wire = match budget.try_consume(&admin, &pending, &1) {
+        Err(Ok(e)) => soroban_sdk::Error::from(e).get_code(),
+        other => panic!("expected a contract error, got {:?}", other),
+    };
+    assert_eq!(wire, Error::BUDGET_NOT_ACTIVE.code());
     assert_ne!(
         Error::BUDGET_DAILY_LIMIT_EXCEEDED.code(),
         Error::BUDGET_TOTAL_EXCEEDED.code()
