@@ -669,6 +669,9 @@ impl BudgetContract {
     pub fn reset(env: Env, caller: Address, budget_id: String) -> Result<(), Error> {
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_not_archived(&budget)?;
+        if budget.period == Period::None {
+            return Err(Error::BudgetResetBoundsExceeded);
+        }
         Self::require_started(&env, &budget).map_err(Error::from)?;
         Self::require_not_expired(&env, &budget)?;
         budget.spent = 0;
@@ -692,6 +695,9 @@ impl BudgetContract {
     pub fn rollover(env: Env, caller: Address, budget_id: String) -> Result<(), Error> {
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_not_archived(&budget)?;
+        if !budget.rollover_enabled {
+            return Err(Error::BudgetRolloverNotAllowed);
+        }
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
         Self::store(&env, &budget_id, &budget);
         Ok(())
