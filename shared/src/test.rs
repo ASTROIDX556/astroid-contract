@@ -1534,7 +1534,10 @@ fn budget_daily_total_and_not_active_codes_are_wire_stable() {
     assert_eq!(Error::BUDGET_NOT_ACTIVE, Error::BudgetNotActive);
     assert_eq!(Error::BUDGET_NOT_ACTIVE.code(), 45);
     assert_eq!(Error::BUDGET_NOT_ACTIVE.wire_name(), "BUDGET_NOT_ACTIVE");
-    assert_eq!(Error::BUDGET_DAILY_LIMIT_EXCEEDED, Error::BudgetDailyLimitExceeded);
+    assert_eq!(
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED,
+        Error::BudgetDailyLimitExceeded
+    );
     assert_eq!(Error::BUDGET_DAILY_LIMIT_EXCEEDED.code(), 97);
     assert_eq!(
         Error::BUDGET_DAILY_LIMIT_EXCEEDED.wire_name(),
@@ -1608,7 +1611,11 @@ fn budget_daily_total_and_not_active_codes_are_wire_stable() {
         Error::BudgetExpired.code(),
     ];
     for (i, code) in codes.iter().enumerate() {
-        assert!(!codes[i + 1..].contains(code), "code {} is claimed twice", code);
+        assert!(
+            !codes[i + 1..].contains(code),
+            "code {} is claimed twice",
+            code
+        );
     }
 }
 

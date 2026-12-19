@@ -138,7 +138,14 @@ fn a_budget_refusal_reaches_the_caller_as_its_canonical_code() {
     // yet (45). Each is asserted on the decoded wire form, and each stays
     // distinct from the generic ceiling-breach code (49).
     let daily = String::from_str(&env, "daily");
-    budget.allocate(&admin, &daily, &1_000, &astroid_budget::Period::Daily, &false, &0);
+    budget.allocate(
+        &admin,
+        &daily,
+        &1_000,
+        &astroid_budget::Period::Daily,
+        &false,
+        &0,
+    );
     budget.consume(&admin, &daily, &1_000);
     assert_eq!(
         code_of(budget.try_consume(&admin, &daily, &1)),
@@ -146,7 +153,14 @@ fn a_budget_refusal_reaches_the_caller_as_its_canonical_code() {
     );
 
     let total = String::from_str(&env, "total");
-    budget.allocate(&admin, &total, &1_000, &astroid_budget::Period::None, &false, &0);
+    budget.allocate(
+        &admin,
+        &total,
+        &1_000,
+        &astroid_budget::Period::None,
+        &false,
+        &0,
+    );
     budget.consume(&admin, &total, &1_000);
     assert_eq!(
         code_of(budget.try_consume(&admin, &total, &1)),
@@ -167,7 +181,10 @@ fn a_budget_refusal_reaches_the_caller_as_its_canonical_code() {
         code_of(budget.try_consume(&admin, &pending, &1)),
         Error::BUDGET_NOT_ACTIVE.code()
     );
-    assert_ne!(Error::BUDGET_DAILY_LIMIT_EXCEEDED.code(), Error::BUDGET_TOTAL_EXCEEDED.code());
+    assert_ne!(
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED.code(),
+        Error::BUDGET_TOTAL_EXCEEDED.code()
+    );
     assert_ne!(
         Error::BUDGET_TOTAL_EXCEEDED.code(),
         Error::BUDGET_LIMIT_EXCEEDED.code()

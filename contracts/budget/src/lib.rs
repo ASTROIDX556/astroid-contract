@@ -1897,11 +1897,13 @@ impl BudgetInterface for BudgetContract {
             // non-recurring budget is drained for good once its ceiling is
             // hit. The generic ceiling-breach code (49) stays published for
             // consumers that still decode it.
-            return Err(if Self::window_of(budget.period, budget.period_seconds).is_some() {
-                BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
-            } else {
-                BudgetError::BUDGET_TOTAL_EXCEEDED
-            });
+            return Err(
+                if Self::window_of(budget.period, budget.period_seconds).is_some() {
+                    BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+                } else {
+                    BudgetError::BUDGET_TOTAL_EXCEEDED
+                },
+            );
         }
         budget.spent = new_spent;
         Self::store(&env, &budget_id, &budget);

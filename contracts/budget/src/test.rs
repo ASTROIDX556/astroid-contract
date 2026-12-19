@@ -4019,8 +4019,7 @@ fn overspend_on_a_recurring_window_reports_the_daily_limit_code() {
     let token = Address::generate(&h.env);
     h.client
         .set_budget_limit(&h.owner, &bid, &token, &50, &3_600);
-    h.client
-        .check_and_record_spend(&h.owner, &bid, &token, &50);
+    h.client.check_and_record_spend(&h.owner, &bid, &token, &50);
     let res = h
         .client
         .try_check_and_record_spend(&h.owner, &bid, &token, &1);
