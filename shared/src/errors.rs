@@ -352,7 +352,7 @@ pub enum Error {
     /// A declared dependency would close a cycle in the dependency graph.
     CircularDependencyDetected = 79,
 
-    // --- Escrow (80-82, 86-87) ---
+    // --- Escrow (80-87) ---
     /// The ledger timestamp is at or past the escrow's deadline, so the
     /// beneficiary release path is closed and the funds are no longer
     /// releasable to the beneficiary.
@@ -366,6 +366,12 @@ pub enum Error {
     /// A milestone is still inside its dispute grace period, so settlement is
     /// not final and the release is held until the window closes.
     GraceActive = 82,
+    /// ESCROW_NOT_READY: the escrow contract is not ready for release (e.g. conditional release triggered prematurely).
+    EscrowNotReady = 110,
+    /// ESCROW_ALREADY_CLAIMED: the escrow has already been claimed/settled.
+    EscrowAlreadyClaimed = 111,
+    /// INVALID_RELEASE_CONDITION: the parameters or conditions for release are invalid.
+    InvalidReleaseCondition = 112,
     /// ESCROW_NOT_EXPIRED: a refund or reclaim was attempted before the
     /// escrow's deadline plus grace period elapsed. The escrow is still within
     /// its active settlement window.
@@ -374,7 +380,6 @@ pub enum Error {
     /// an escrow that has already reached a terminal state (Released,
     /// Refunded, or Closed). No further value movement is permitted.
     EscrowAlreadySettled = 87,
-
     // --- Treasury (83-85, 88-89) ---
     /// A spend would breach a per-asset allowance: the treasury's per-agent
     /// withdrawal allowance or a policy's per-asset spending allowance.
@@ -423,7 +428,7 @@ impl Error {
     /// Every variant the protocol can report, in the order the enum declares
     /// them. The audit walks this list, so a variant added to (or removed from)
     /// the enum without a matching entry fails `error_code_table_is_frozen`.
-    pub const ALL: [Error; 79] = [
+    pub const ALL: [Error; 81] = [
         // --- Generic / lifecycle (1-6) ---
         Error::NotFound,
         Error::AlreadyExists,
@@ -507,10 +512,11 @@ impl Error {
         Error::AllowanceExceeded,
         Error::AllowanceExpired,
         Error::TreasuryPaused,
+        Error::EscrowNotReady,
+        Error::EscrowAlreadyClaimed,
+        Error::InvalidReleaseCondition,
         Error::EscrowNotExpired,
         Error::EscrowAlreadySettled,
-        Error::AllocationLimitExceeded,
-        Error::EmergencySweepUnauthorized,
         // --- Escrow continuation (95) ---
         Error::UnauthorizedCancellation,
         // --- Budget rollover (96) ---
@@ -620,9 +626,12 @@ impl Error {
             Error::PrerequisiteNotMet => "PREREQUISITE_NOT_MET",
             Error::CircularDependencyDetected => "CIRCULAR_DEPENDENCY_DETECTED",
             Error::ProposalDefeated => "PROPOSAL_DEFEATED",
-            // --- Escrow (80-82, 86-87) ---
+            // --- Escrow (80-87) ---
             Error::EscrowExpired => "ESCROW_EXPIRED",
             Error::TimeLockActive => "TIME_LOCK_ACTIVE",
+            Error::EscrowNotReady => "ESCROW_NOT_READY",
+            Error::EscrowAlreadyClaimed => "ESCROW_ALREADY_CLAIMED",
+            Error::InvalidReleaseCondition => "INVALID_RELEASE_CONDITION",
             Error::GraceActive => "GRACE_ACTIVE",
             Error::EscrowNotExpired => "ESCROW_NOT_EXPIRED",
             Error::EscrowAlreadySettled => "ESCROW_ALREADY_SETTLED",
