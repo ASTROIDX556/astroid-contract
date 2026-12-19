@@ -397,8 +397,8 @@ impl BudgetContract {
         max_rollover_cap: i128,
         expires_at: u64,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(max_rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(max_rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -461,8 +461,8 @@ impl BudgetContract {
         owner.require_auth();
         require_non_empty(&budget_id)?;
         Self::require_valid_limit(limit)?;
-        Self::require_valid_limit(rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -558,8 +558,8 @@ impl BudgetContract {
         rollover_cap: i128,
         rollover_max_bps: i128,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(rollover_cap)?;
-        Self::require_valid_limit(rollover_max_bps)?;
+        Self::require_valid_rollover_setting(rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_max_bps)?;
         // A percentage cap of 100% or more would not bound anything.
         if rollover_max_bps >= BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
@@ -631,8 +631,8 @@ impl BudgetContract {
         rollover_bps: i128,
         max_rollover_cap: i128,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(max_rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(max_rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -902,8 +902,8 @@ impl BudgetContract {
         max_rollover_cap: i128,
     ) -> Result<(), Error> {
         Self::require_valid_limit(limit)?;
-        Self::require_valid_limit(max_rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(max_rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -943,8 +943,8 @@ impl BudgetContract {
         rollover_bps: i128,
         max_rollover_cap: i128,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(max_rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(max_rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -1270,11 +1270,16 @@ impl BudgetContract {
         }
         Ok(budget)
     }
-    /// Limits and rollover caps are strictly positive (0 is not allowed).
+    /// Budget limits are strictly positive (0 is not allowed).
     ///
     /// Rejects zero and negative amounts with [`Error::InvalidAmount`].
     fn require_valid_limit(limit: i128) -> Result<(), Error> {
         require_positive_amount(limit)
+    }
+
+    /// Rollover settings are non-negative (0 means disabled/uncapped).
+    fn require_valid_rollover_setting(value: i128) -> Result<(), Error> {
+        require_non_negative_amount(value)
     }
     /// Archiving is terminal: no administrative change may revive a budget.
     fn require_not_archived(budget: &Budget) -> Result<(), Error> {
