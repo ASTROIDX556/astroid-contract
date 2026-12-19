@@ -1750,6 +1750,29 @@ fn multi_window_gap_does_not_compound_rollover() {
 }
 
 #[test]
+fn multi_window_gap_applies_rollover_percentage_to_idle_periods() {
+    let h = setup();
+    let budget_id = id(&h.env, "partial-rollover");
+    h.client.allocate_with_rollover(
+        &h.owner,
+        &budget_id,
+        &1_000,
+        &Period::Weekly,
+        &true,
+        &5_000,
+        &0,
+        &0,
+    );
+    h.client.consume(&h.owner, &budget_id, &600);
+
+    h.env.ledger().set_timestamp(1_000 + 3 * WEEK);
+    // Carry 50% of the closing remainder (400) and 50% of each
+    // fully idle period's base limit (2 * 500).
+    assert_eq!(h.client.remaining(&budget_id), 2_200);
+    assert_eq!(h.client.get(&budget_id).rollover_credit, 1_200);
+}
+
+#[test]
 fn percentage_cap_bounds_a_multi_window_gap() {
     let h = setup();
     allocate(&h, "eng", 1_000, Period::Weekly, true);
@@ -1836,11 +1859,15 @@ fn capacity_beyond_i128_max_surfaces_overflow_not_wrapping() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn zero_limit_budget_rejects_every_spend() {
+fn zero_per_asset_limit_rejects_every_spend() {
     let h = setup();
-    allocate(&h, "closed", 0, Period::None, false);
-    assert_eq!(h.client.remaining(&id(&h.env, "closed")), 0);
-    let res = h.client.try_consume(&h.owner, &id(&h.env, "closed"), &1);
+    allocate(&h, "closed", 1_000, Period::None, false);
+    let token = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &id(&h.env, "closed"), &token, &0, &0);
+    let res = h
+        .client
+        .try_check_and_record_spend(&h.owner, &id(&h.env, "closed"), &token, &1);
     assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
     // Nothing was spent, so nothing can be released either.
     let res = h.client.try_release(&h.owner, &id(&h.env, "closed"), &1);
@@ -2801,6 +2828,27 @@ fn negative_and_zero_caps_and_limits_are_rejected_consistently() {
         .client
         .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1);
     assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+}
+
+#[test]
+fn allocate_with_rollover_accepts_zero_uncapped_settings() {
+    let h = setup();
+    let budget_id = id(&h.env, "zero-rollover");
+
+    h.client.allocate_with_rollover(
+        &h.owner,
+        &budget_id,
+        &1_000,
+        &Period::Daily,
+        &true,
+        &0,
+        &0,
+        &0,
+    );
+
+    let budget = h.client.get(&budget_id);
+    assert_eq!(budget.rollover_bps, 0);
+    assert_eq!(budget.rollover_cap, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -4607,6 +4655,7 @@ fn window_rollover_resets_spent_to_zero() {
 
     // Advance exactly one day
     h.env.ledger().set_timestamp(1_000 + DAY);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_000);
     let b2: Budget = h.client.get(&id(&h.env, "eng"));
     assert_eq!(b2.spent, 0, "spent should reset at window boundary");
     assert_eq!(b2.window_start, 1_000 + DAY, "window_start should advance");
@@ -4647,6 +4696,7 @@ fn window_rollover_just_after_boundary_still_resets() {
 
     // Advance to one second after the boundary
     h.env.ledger().set_timestamp(1_000 + DAY + 1);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_000);
     let b: Budget = h.client.get(&id(&h.env, "eng"));
     assert_eq!(b.spent, 0, "spent should still be reset");
     assert_eq!(b.window_start, 1_000 + DAY);
@@ -4846,9 +4896,9 @@ fn multiple_period_transitions_settle_correctly() {
     h.env.ledger().set_timestamp(1_000 + 10 * WEEK);
 
     // Should settle all 10 periods at once
-    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_000 + 9_000);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_000 + 10_000);
     let b: Budget = h.client.get(&id(&h.env, "eng"));
-    assert_eq!(b.rollover_credit, 9_000);
+    assert_eq!(b.rollover_credit, 10_000);
     assert_eq!(b.window_start, 1_000 + 10 * WEEK);
 }
 

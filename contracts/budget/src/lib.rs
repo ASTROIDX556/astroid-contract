@@ -42,9 +42,10 @@
 //! When several whole windows lapse with no activity in between (a multi-window
 //! gap), the hook still settles in a single step. Rollover **does not compound
 //! across lapsed windows**: only the immediately preceding window contributes
-//! its unspent remainder; every fully idle window inside the gap contributes a
-//! full base limit, and the accumulated total is clamped once to the budget's
-//! effective rollover cap. Without that clamp a budget left dormant for `n`
+//! its unspent remainder; every fully idle window inside the gap contributes
+//! the configured rollover percentage of the base limit, and the accumulated
+//! total is clamped once to the budget's effective rollover cap. Without that
+//! clamp a budget left dormant for `n`
 //! windows could accrue roughly `n × limit`, letting an agent drain far more
 //! than one period's worth of allowance in a single window — exactly what the
 //! cap exists to prevent. (Deliberate design decision, see the PR for #246.)
@@ -55,9 +56,10 @@
 //! cap** — the smaller of the owner-set absolute `rollover_cap` (0 = uncapped)
 //! and the protocol percentage ceiling `rollover_max_bps` of the base limit
 //! (0 = uncapped). The closing balance *replaces* the credit carried into the
-//! period instead of stacking on top of it, so an untouched budget gains
-//! exactly one base limit per period and can never outrun the allowance it was
-//! granted. The cap is what stops a budget that is left idle for a long stretch
+//! period instead of stacking on top of it, so an untouched budget gains only
+//! the configured rollover percentage of its base limit per period and cannot
+//! outrun the allowance it was granted. A configured cap stops a budget that is
+//! left idle for a long stretch
 //! from silently accruing a balance far larger than the limit it was granted,
 //! which an agent could then drain in one period.
 //!
@@ -704,7 +706,7 @@ impl BudgetContract {
         budget_id: String,
         new_limit: i128,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(new_limit)?;
+        require_positive_amount(new_limit)?;
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_not_archived(&budget)?;
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
@@ -862,7 +864,7 @@ impl BudgetContract {
         limit: i128,
         window_seconds: u64,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(limit)?;
+        require_non_negative_amount(limit)?;
         let budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_active(&budget)?;
         Self::require_not_expired(&env, &budget)?;
@@ -1132,16 +1134,9 @@ impl BudgetContract {
         Ok(())
     }
     // --- views ---
+    /// Read the stored budget without settling or persisting a window transition.
     pub fn get(env: Env, budget_id: String) -> Result<Budget, Error> {
-        let mut budget = Self::load(&env, &budget_id)?;
-        if env.ledger().timestamp() < budget.window_start {
-            return Ok(budget);
-        }
-        // Settle any due window transition so the returned budget reflects the
-        // current period, then persist the updated state.
-        Self::window_transition(&env, &mut budget, &budget_id, false)?;
-        Self::store(&env, &budget_id, &budget);
-        Ok(budget)
+        Self::load(&env, &budget_id)
     }
 
     /// Read a per-asset limit, settling any due window reset first so the
@@ -1394,7 +1389,8 @@ impl BudgetContract {
     ///   the current period;
     /// - when the window has lapsed with rollover **enabled**, the carry is
     ///   the `rollover_bps` percentage of the unspent remainder of
-    ///   `limit + rollover_credit`, plus one full base limit per fully idle
+    ///   `limit + rollover_credit`, plus the configured rollover percentage
+    ///   of the base limit per fully idle
     ///   period inside a multi-period gap, then clamped once more to the
     ///   effective cap. Rollover does not compound: only the immediately
     ///   preceding period contributes its remainder (the deliberate design
@@ -1440,7 +1436,8 @@ impl BudgetContract {
             return Err(Error::BUDGET_ROLLOVER_EXCEEDED);
         }
 
-        // The current period's remainder, plus one full base limit for every
+        // The closing period's remainder, plus the configured rollover
+        // percentage of the base limit for every
         // further period that came and went entirely untouched. `leftover`
         // already accounts for any credit carried into this window because
         // the period's capacity is `limit + rollover_credit`. Re-adding the
@@ -1464,18 +1461,11 @@ impl BudgetContract {
             // with `allow_deficit` is handled by the deficit arm above.)
             let unspent = if leftover > 0 { leftover } else { 0 };
             let cap = Self::effective_rollover_cap(budget)?;
-            let mut credit = if periods == 1 {
-                // Single period transition: carry unspent from current period
-                calculate_budget_rollover(unspent, budget.rollover_bps, cap)?
-            } else {
-                // Multi-period transition: only accumulate from idle periods,
-                // not the current period's unspent (which is part of fresh allocation)
-                0i128
-            };
+            let mut credit = calculate_budget_rollover(unspent, budget.rollover_bps, cap)?;
             if periods > 1 {
-                // Accumulate one full base limit for each idle period
+                // Accumulate each fully idle period after the closing period.
                 let idle = safe_sub(periods, 1)?;
-                credit = Self::accrue_idle_periods(credit, budget, idle)?;
+                credit = Self::accrue_idle_periods(credit, budget, idle, cap)?;
                 credit = Self::apply_cap(credit, cap);
             }
             credit
@@ -1732,11 +1722,19 @@ impl BudgetContract {
     /// the cap immediately afterwards, so a budget left dormant for a very long
     /// stretch settles at its cap rather than becoming permanently unusable.
     /// An uncapped budget uses checked math and surfaces [`Error::Overflow`].
-    fn accrue_idle_periods(credit: i128, budget: &Budget, idle: i128) -> Result<i128, Error> {
-        if budget.rollover_cap != 0 {
-            return Ok(credit.saturating_add(budget.limit.saturating_mul(idle)));
+    fn accrue_idle_periods(
+        credit: i128,
+        budget: &Budget,
+        idle: i128,
+        cap: i128,
+    ) -> Result<i128, Error> {
+        let per_period = calculate_budget_rollover(budget.limit, budget.rollover_bps, 0)?;
+        if cap != 0 {
+            return Ok(credit
+                .saturating_add(per_period.saturating_mul(idle))
+                .min(cap));
         }
-        safe_add(credit, safe_mul(budget.limit, idle)?)
+        safe_add(credit, safe_mul(per_period, idle)?)
     }
 
     /// Per-asset counterpart of [`Self::window_transition`].
