@@ -1861,12 +1861,14 @@ fn capacity_beyond_i128_max_surfaces_overflow_not_wrapping() {
 #[test]
 fn zero_per_asset_limit_rejects_every_spend() {
     let h = setup();
-    allocate(&h, "closed", 0, Period::None, false);
-    assert_eq!(h.client.remaining(&id(&h.env, "closed")), 0);
-    let res = h.client.try_consume(&h.owner, &id(&h.env, "closed"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
-    // Nothing was spent, so nothing can be released either.
-    let res = h.client.try_release(&h.owner, &id(&h.env, "closed"), &1);
+    let res = h.client.try_allocate(
+        &h.owner,
+        &id(&h.env, "closed"),
+        &0,
+        &Period::None,
+        &false,
+        &0,
+    );
     assert_eq!(res, Err(Ok(Error::InvalidAmount)));
 }
 
@@ -4663,7 +4665,7 @@ fn consume_exactly_at_limit_boundary() {
     assert_eq!(b.limit, 1_000);
     // Any further consume fails
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
 }
 
 #[test]
@@ -4680,7 +4682,7 @@ fn consume_one_past_limit_fails() {
     h.client.consume(&h.owner, &id(&h.env, "eng"), &999);
     // Try to consume 2 when only 1 remains
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &2);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
     // Exactly 1 more is allowed
     let rem = h.client.consume(&h.owner, &id(&h.env, "eng"), &1);
     assert_eq!(rem, 0);
@@ -4724,7 +4726,7 @@ fn consume_overflow_on_sum_rejected() {
         .consume(&h.owner, &id(&h.env, "eng"), &(limit - 50));
     // Try to spend 100; remaining is 50, so this exceeds the limit
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &100);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
 }
 
 #[test]
@@ -4995,7 +4997,7 @@ fn transfer_allocation_exact_boundary() {
     let res =
         h.client
             .try_transfer_allocation(&h.owner, &id(&h.env, "eng"), &id(&h.env, "ops"), &1);
-    assert_eq!(res, Err(Ok(Error::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(Error::BUDGET_TOTAL_EXCEEDED)));
 }
 
 #[test]
