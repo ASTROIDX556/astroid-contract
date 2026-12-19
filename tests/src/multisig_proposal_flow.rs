@@ -92,7 +92,8 @@ fn test_multisig_proposal_complete_lifecycle() {
     assert_eq!(state_after_s1, ProposalState::Approved);
 
     h.proposal_client.execute(&h.proposer, &proposal_id);
-    assert_eq!(h.proposal_client.state(&proposal_id), ProposalState::Executed);
+    let state_after_exec = h.proposal_client.state(&proposal_id);
+    assert_eq!(state_after_exec, ProposalState::Executed);
 
     h.proposal_client.close(&h.proposer, &proposal_id);
     assert_eq!(h.proposal_client.state(&proposal_id), ProposalState::Closed);
@@ -130,7 +131,8 @@ fn test_multisig_proposal_threshold_edge_cases() {
 
     // Execution succeeds
     h.proposal_client.execute(&h.proposer, &proposal_id);
-    assert_eq!(h.proposal_client.state(&proposal_id), ProposalState::Executed);
+    let state_after_exec2 = h.proposal_client.state(&proposal_id);
+    assert_eq!(state_after_exec2, ProposalState::Executed);
 }
 
 #[test]
