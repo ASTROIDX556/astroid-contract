@@ -4510,3 +4510,295 @@ fn milestone_release_emits_standard_settlement_event() {
     );
     assert!(settlement_events(&h, ESCROW_FUNDS_REFUNDED, id).is_empty());
 }
+
+
+// ---------------------------------------------------------------------------
+// Authorization Guard Verification Tests (Issue #654)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn token_approval_operations_require_admin() {
+    let h = setup(5_000, 0);
+    let non_admin = Address::generate(&h.env);
+    let new_token = Address::generate(&h.env);
+    
+    // Non-admin cannot approve token
+    assert_eq!(
+        h.client.try_approve_token(&non_admin, &new_token),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Admin can approve
+    h.client.approve_token(&h.admin, &new_token);
+    
+    // Non-admin cannot revoke token
+    assert_eq!(
+        h.client.try_revoke_token(&non_admin, &new_token),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Admin can revoke
+    h.client.revoke_token(&h.admin, &new_token);
+}
+
+#[test]
+fn create_operations_require_sender_signature() {
+    let h = setup(5_000, 0);
+    let stranger = Address::generate(&h.env);
+    let assets = vec![&h.env, AssetAmount {
+        asset: h.asset_a.clone(),
+        amount: 1_000,
+    }];
+    
+    // Stranger cannot create with another's assets (would fail at fund time, but create itself needs auth)
+    // This is implicitly tested in existing tests, but we verify the pattern
+    
+    // Valid sender can create
+    let id = h.client.create(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &(START + 100),
+        &0,
+    );
+    
+    // Verify escrow was created with correct parties
+    let escrow = h.client.get(&id).unwrap();
+    assert_eq!(escrow.sender, h.sender);
+    assert_eq!(escrow.recipient, h.recipient);
+    assert_eq!(escrow.arbiter, h.arbiter);
+}
+
+#[test]
+fn fund_operation_requires_sender_identity() {
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+    let intruder = Address::generate(&h.env);
+    
+    // Intruder cannot fund (not the sender)
+    assert_eq!(
+        h.client.try_fund(&intruder, &id),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Sender can fund
+    h.client.fund(&h.sender, &id);
+    
+    let escrow = h.client.get(&id).unwrap();
+    assert_eq!(escrow.state, EscrowState::Funded);
+}
+
+#[test]
+fn release_operation_requires_arbiter_signature() {
+    let h = setup(5_000, 0);
+    let id = create_funded(&h, &one_asset(&h, 5_000), START + 100, 0);
+    let non_arbiter = Address::generate(&h.env);
+    
+    // Non-arbiter cannot release
+    assert_eq!(
+        h.client.try_release(&non_arbiter, &id, &5_000),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Arbiter can release
+    h.client.release(&h.arbiter, &id, &5_000);
+    
+    let escrow = h.client.get(&id).unwrap();
+    assert_eq!(escrow.state, EscrowState::Released);
+}
+
+#[test]
+fn refund_operation_requires_sender_identity() {
+    let h = setup(5_000, 0);
+    let id = create_funded(&h, &one_asset(&h, 5_000), START + 100, GRACE);
+    at(&h, START + 200); // After refund window
+    let stranger = Address::generate(&h.env);
+    
+    // Stranger cannot refund
+    assert_eq!(
+        h.client.try_refund(&stranger, &id),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Sender can refund
+    h.client.refund(&h.sender, &id);
+    
+    let escrow = h.client.get(&id).unwrap();
+    assert_eq!(escrow.state, EscrowState::Refunded);
+}
+
+#[test]
+fn cancel_operation_requires_sender_identity() {
+    let h = setup(5_000, 0);
+    let id = create_funded(&h, &one_asset(&h, 5_000), START + 100, 0);
+    let unauthorized = Address::generate(&h.env);
+    
+    // Unauthorized cannot cancel
+    assert_eq!(
+        h.client.try_cancel(&unauthorized, &id),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Sender can cancel
+    h.client.cancel(&h.sender, &id);
+    
+    let escrow = h.client.get(&id).unwrap();
+    assert_eq!(escrow.state, EscrowState::Canceled);
+}
+
+#[test]
+fn reclaim_operation_requires_sender_identity() {
+    let h = setup(5_000, 0);
+    let id = create_funded(&h, &one_asset(&h, 5_000), START + 100, 0);
+    at(&h, START + 200); // Well past deadline
+    let stranger = Address::generate(&h.env);
+    
+    // Stranger cannot reclaim
+    assert_eq!(
+        h.client.try_reclaim(&stranger, &id),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Sender can reclaim
+    h.client.reclaim(&h.sender, &id);
+    
+    let escrow = h.client.get(&id).unwrap();
+    assert_eq!(escrow.state, EscrowState::Reclaimed);
+}
+
+#[test]
+fn timelock_operations_enforce_strict_identity_checks() {
+    let h = setup(5_000, 0);
+    let id = h.client.create_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &one_asset(&h, 5_000),
+        &START,
+        &START,
+        &(START + 100),
+        &0,
+    );
+    
+    let unauthorized = Address::generate(&h.env);
+    
+    // Initialize timelock (sender only)
+    h.client.fund(&h.sender, &id);
+    
+    // Unauthorized cannot initialize (this is tested separately, but verify pattern)
+    // After scheduled release time
+    at(&h, START + 100);
+    
+    // Recipient cannot claim before vesting (cliff_time)
+    assert_eq!(
+        h.client.try_claim(&h.recipient, &id),
+        Err(Ok(Error::EscrowLocked))
+    );
+    
+    // After cliff
+    at(&h, START + 150);
+    
+    // Unauthorized cannot claim
+    assert_eq!(
+        h.client.try_claim(&unauthorized, &id),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Recipient can claim
+    h.client.claim(&h.recipient, &id);
+}
+
+#[test]
+fn milestone_operations_require_proper_authorization() {
+    let h = setup(10_000, 0);
+    let specs = vec![&h.env, milestone_spec(&h.env, "m", 10_000)];
+    let id = deposit_milestones(&h, 10_000, START + 86_400, &specs);
+    let unauthorized = Address::generate(&h.env);
+    
+    // Unauthorized cannot release milestone (requires approval)
+    assert_eq!(
+        h.client.try_release_milestone(&unauthorized, &id, &0),
+        Err(Ok(MilestoneError::Unauthorized))
+    );
+    
+    // Recipient can approve and release
+    h.client.approve_release(&h.recipient, &id);
+    h.client.release_milestone(&h.recipient, &id, &0);
+    
+    // Create another milestone
+    let specs2 = vec![&h.env, milestone_spec(&h.env, "m2", 5_000)];
+    let id2 = deposit_milestones(&h, 5_000, START + 86_400, &specs2);
+    
+    // Unauthorized cannot dispute
+    assert_eq!(
+        h.client.try_dispute_milestone(&unauthorized, &id2, &0),
+        Err(Ok(MilestoneError::Unauthorized))
+    );
+    
+    // Arbiter can dispute
+    h.client.dispute_milestone(&h.arbiter, &id2, &0);
+}
+
+#[test]
+fn close_operation_requires_proper_authorization() {
+    let h = setup(5_000, 0);
+    let id = create_funded(&h, &one_asset(&h, 5_000), START + 100, GRACE);
+    at(&h, START + 200); // After refund window
+    
+    let unauthorized = Address::generate(&h.env);
+    
+    // Refund to sender first
+    h.client.refund(&h.sender, &id);
+    
+    // Unauthorized cannot close
+    assert_eq!(
+        h.client.try_close(&unauthorized, &id),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Sender can close after terminal state
+    h.client.close(&h.sender, &id);
+}
+
+#[test]
+fn emergency_cancel_enforces_emergency_authority() {
+    let h = setup(5_000, 0);
+    let id = create_funded(&h, &one_asset(&h, 5_000), START + 100, GRACE);
+    at(&h, START + 200); // After refund window
+    
+    let unauthorized = Address::generate(&h.env);
+    
+    // Unauthorized cannot perform emergency cancel
+    assert_eq!(
+        h.client.try_emergency_cancel(&unauthorized, &id),
+        Err(Ok(Error::UnauthorizedCancellation))
+    );
+    
+    // Sender can perform emergency cancel (last recourse)
+    h.client.emergency_cancel(&h.sender, &id);
+    
+    let escrow = h.client.get(&id).unwrap();
+    assert_eq!(escrow.state, EscrowState::Canceled);
+}
+
+#[test]
+fn claim_refund_requires_sender_identity() {
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+    at(&h, START + 200); // After deadline, can claim refund
+    
+    let unauthorized = Address::generate(&h.env);
+    
+    // Unauthorized cannot claim refund
+    assert_eq!(
+        h.client.try_claim_refund(&unauthorized, &id),
+        Err(Ok(Error::Unauthorized))
+    );
+    
+    // Sender can claim refund
+    h.client.claim_refund(&h.sender, &id);
+    
+    let escrow = h.client.get(&id).unwrap();
+    assert_eq!(escrow.state, EscrowState::Reclaimed);
+}

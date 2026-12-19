@@ -5930,3 +5930,175 @@ fn set_rule_combination_strategy_emits_policy_modified_event() {
     
     assert!(policy_modified_found, "PolicyModified event should be emitted for strategy change");
 }
+
+
+// ---------------------------------------------------------------------------
+// Authorization Guard Verification Tests (Issue #654)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn register_policy_requires_owner_signature() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    
+    let contract_id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &contract_id);
+    
+    client.initialize();
+    
+    // Owner can register
+    client.register_policy(
+        &owner,
+        &String::from_str(&env, "owner-policy"),
+        &BytesN::from_array(&env, &[0u8; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+    
+    // Stranger cannot register
+    let result = client.try_register_policy(
+        &stranger,
+        &String::from_str(&env, "stranger-policy"),
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+    
+    assert!(result.is_err(), "Stranger should not be able to register policy");
+}
+
+#[test]
+fn all_policy_modifications_require_owner_verification() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let unauthorized = Address::generate(&env);
+    let asset = Address::generate(&env);
+    
+    let contract_id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &contract_id);
+    
+    client.initialize();
+    let policy_id = String::from_str(&env, "test-policy");
+    
+    client.register_policy(
+        &owner,
+        &policy_id,
+        &BytesN::from_array(&env, &[0u8; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+    
+    // Test each modification function rejects unauthorized caller
+    let modifications = vec![
+        // set_enabled
+        ("set_enabled", Box::new(|| {
+            client.try_set_enabled(&unauthorized, &policy_id, &false)
+        }) as Box<dyn Fn() -> Result<(), Result<Error, soroban_sdk::Error>>>),
+    ];
+    
+    // set_enabled specifically
+    assert_eq!(
+        client.try_set_enabled(&unauthorized, &policy_id, &false),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    
+    // set_rule_combination_strategy
+    assert_eq!(
+        client.try_set_rule_combination_strategy(
+            &unauthorized,
+            &policy_id,
+            &PolicyCombinationStrategy::Any
+        ),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    
+    // set_transfer_window
+    assert_eq!(
+        client.try_set_transfer_window(&unauthorized, &policy_id, &0, &100, &86400),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    
+    // add_asset_to_whitelist
+    assert_eq!(
+        client.try_add_asset_to_whitelist(&unauthorized, &policy_id, &asset),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    
+    // set_allowance
+    assert_eq!(
+        client.try_set_allowance(&unauthorized, &policy_id, &asset, &1_000_000, &0),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    
+    // Owner can perform all modifications
+    client.set_enabled(&owner, &policy_id, &false);
+    client.set_rule_combination_strategy(&owner, &policy_id, &PolicyCombinationStrategy::Any);
+    client.set_transfer_window(&owner, &policy_id, &0, &100, &86400);
+    client.add_asset_to_whitelist(&owner, &policy_id, &asset);
+    client.set_allowance(&owner, &policy_id, &asset, &1_000_000, &0);
+}
+
+#[test]
+fn policy_rule_operations_require_owner_verification() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let unauthorized = Address::generate(&env);
+    
+    let contract_id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &contract_id);
+    
+    client.initialize();
+    let policy_id = String::from_str(&env, "rule-policy");
+    
+    client.register_policy(
+        &owner,
+        &policy_id,
+        &BytesN::from_array(&env, &[0u8; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+    
+    let tree = vec![
+        &env,
+        RuleNode {
+            left: 0,
+            right: 0,
+            op: RuleOp::MaxAmount,
+            value: 100,
+        },
+    ];
+    
+    // Unauthorized cannot set composite rule
+    assert_eq!(
+        client.try_set_composite_rule(&unauthorized, &policy_id, &tree),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    
+    // Authorized can set composite rule
+    client.set_composite_rule(&owner, &policy_id, &tree);
+    
+    // Unauthorized cannot clear composite rule
+    assert_eq!(
+        client.try_clear_composite_rule(&unauthorized, &policy_id),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    
+    // Owner can clear
+    client.clear_composite_rule(&owner, &policy_id);
+}
