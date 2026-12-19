@@ -1343,7 +1343,8 @@ impl PolicyContract {
         Ok(())
     }
 
-    /// Remove an address from the restricted blacklist (owner only).
+    /// Remove an address from the restricted blacklist (owner of the policy
+    /// that added the entry only).
     pub fn remove_blacklist(
         env: Env,
         caller: Address,
@@ -1352,8 +1353,13 @@ impl PolicyContract {
     ) -> Result<(), Error> {
         Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
+        let recorded_policy: String = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        if recorded_policy != policy_id {
+            return Err(Error::PolicyUnauthorizedSigner);
         }
         env.storage().persistent().remove(&key);
         events::emit(
@@ -1387,7 +1393,8 @@ impl PolicyContract {
         Ok(())
     }
 
-    /// Remove a merchant address from the merchant blacklist (owner only).
+    /// Remove a merchant address from the merchant blacklist (owner of the
+    /// policy that added the entry only).
     pub fn remove_merchant_blacklist(
         env: Env,
         caller: Address,
@@ -1396,8 +1403,13 @@ impl PolicyContract {
     ) -> Result<(), Error> {
         Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::MerchantBlacklist(merchant_address.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
+        let recorded_policy: String = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        if recorded_policy != policy_id {
+            return Err(Error::PolicyUnauthorizedSigner);
         }
         env.storage().persistent().remove(&key);
         events::emit(
@@ -1432,7 +1444,8 @@ impl PolicyContract {
         Ok(())
     }
 
-    /// Remove a spending category from the category blacklist (owner only).
+    /// Remove a spending category from the category blacklist (owner of the
+    /// policy that added the entry only).
     pub fn remove_category_blacklist(
         env: Env,
         caller: Address,
@@ -1441,8 +1454,13 @@ impl PolicyContract {
     ) -> Result<(), Error> {
         Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::CategoryBlacklist(category.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
+        let recorded_policy: String = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        if recorded_policy != policy_id {
+            return Err(Error::PolicyUnauthorizedSigner);
         }
         env.storage().persistent().remove(&key);
         events::emit(
@@ -1478,7 +1496,8 @@ impl PolicyContract {
         Ok(())
     }
 
-    /// Remove a recipient address from the blocklist (owner only).
+    /// Remove a recipient address from the blocklist (owner of the policy
+    /// that added the entry only).
     pub fn remove_from_blocklist(
         env: Env,
         caller: Address,
@@ -1487,8 +1506,13 @@ impl PolicyContract {
     ) -> Result<(), Error> {
         Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
+        let recorded_policy: String = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        if recorded_policy != policy_id {
+            return Err(Error::PolicyUnauthorizedSigner);
         }
         env.storage().persistent().remove(&key);
         events::emit(
@@ -2932,9 +2956,17 @@ impl PolicyContract {
 
     /// Publish the violation event for a denial, unless the rule that produced it
     /// already reported itself (see [`PolicyDenialReason::is_self_reported`]).
+    /// When a policy expires, also publish the canonical `PolicyExpired` event
+    /// (Issue #587).
     fn report_denial(env: &Env, policy_id: &String, reason: PolicyDenialReason) {
         if !reason.is_self_reported() {
             events_policy_violation(env, policy_id, reason.as_str());
+        }
+        if reason == PolicyDenialReason::Expired {
+            let expired_at = Self::load(env, policy_id)
+                .map(|p| p.expires_at)
+                .unwrap_or(0);
+            events::policy_expired(env, policy_id, expired_at, env.ledger().timestamp());
         }
     }
 
@@ -3033,7 +3065,8 @@ impl PolicyContract {
         }
         if policy.expires_at != 0 && now >= policy.expires_at {
             events_policy_violation(&env, &policy_id, PolicyDenialReason::Expired.as_str());
-            return Err(Error::PolicyDenied);
+            events::policy_expired(&env, &policy_id, policy.expires_at, now);
+            return Err(Error::PolicyExpired);
         }
 
         // Rules 2-4: recipient admission. One evaluation context shares the two

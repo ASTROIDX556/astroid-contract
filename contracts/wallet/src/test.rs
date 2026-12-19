@@ -3346,3 +3346,125 @@ fn wallet_execution_with_parameterized_timelock() {
         .withdraw_with_timelock(&owner, &id, &h.token, &300, &target_time);
     assert_eq!(h.client.balance(&id, &h.token), 1_200);
 }
+
+#[test]
+fn parameterized_timelock_cannot_bypass_stored_timelock() {
+    let h = setup();
+    let owner = Address::generate(&h.env);
+    let id = h.client.create_wallet(&owner);
+    let to = Address::generate(&h.env);
+    mint(&h, &owner, 1_000);
+    h.client.deposit(&id, &owner, &h.token, &1_000);
+
+    let now = 5_000;
+    h.env.ledger().with_mut(|l| l.timestamp = now);
+    let stored_unlock = now + 1_000;
+    h.client.set_timelock(&owner, &id, &stored_unlock);
+
+    // Passing a shorter non-zero scheduled_execution_time must NOT bypass stored timelock
+    assert_eq!(
+        h.client
+            .try_transfer_with_timelock(&owner, &id, &to, &h.token, &200, &1),
+        Err(Ok(Error::TimelockNotExpired))
+    );
+    assert_eq!(
+        h.client
+            .try_withdraw_with_timelock(&owner, &id, &h.token, &200, &now),
+        Err(Ok(Error::TimelockNotExpired))
+    );
+
+    // Once the stored timelock expires, execution succeeds
+    h.env.ledger().with_mut(|l| l.timestamp = stored_unlock);
+    h.client
+        .transfer_with_timelock(&owner, &id, &to, &h.token, &200, &1);
+    assert_eq!(h.client.balance(&id, &h.token), 800);
+    assert_eq!(token_balance(&h, &to), 200);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #586: persistent storage TTL extension on wallet reads/writes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persistent_storage_ttl_is_extended_during_core_wallet_operations() {
+    use astroid_shared::constants::{PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD};
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let h = setup();
+    let owner = Address::generate(&h.env);
+    let id = h.client.create_wallet(&owner);
+    mint(&h, &owner, 1_000);
+    h.client.deposit(&id, &owner, &h.token, &1_000);
+    h.client
+        .set_velocity_limit(&owner, &id, &h.token, &500, &60);
+
+    let contract_id = h.client.address.clone();
+    let wallet_key = crate::storage::DataKey::Wallet(id);
+    let balance_key = crate::storage::DataKey::Balance(id, h.token.clone());
+    let vel_key = crate::storage::DataKey::VelocityLimit(id, h.token.clone());
+
+    let advance = PERSISTENT_BUMP_AMOUNT - PERSISTENT_LIFETIME_THRESHOLD + 100;
+    h.env.ledger().with_mut(|l| l.sequence_number += advance);
+
+    let ttl_before = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&wallet_key)
+    });
+    assert!(ttl_before <= PERSISTENT_LIFETIME_THRESHOLD);
+
+    // Core reads refresh persistent TTLs.
+    let _ = h.client.get_wallet(&id);
+    assert_eq!(h.client.balance(&id, &h.token), 1_000);
+    assert!(h.client.get_velocity_limit(&id, &h.token).is_some());
+
+    h.env.as_contract(&contract_id, || {
+        let persistent = h.env.storage().persistent();
+        assert!(persistent.get_ttl(&wallet_key) >= PERSISTENT_BUMP_AMOUNT);
+        assert!(persistent.get_ttl(&balance_key) >= PERSISTENT_BUMP_AMOUNT);
+        assert!(persistent.get_ttl(&vel_key) >= PERSISTENT_BUMP_AMOUNT);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Issue #588: spending velocity guardrail check, VelocityExceeded & event
+// ---------------------------------------------------------------------------
+
+#[test]
+fn check_velocity_limit_blocks_rapid_spends_and_recovers_after_window() {
+    let h = setup();
+    let owner = Address::generate(&h.env);
+    let recipient = Address::generate(&h.env);
+    let id = h.client.create_wallet(&owner);
+    mint(&h, &owner, 5_000);
+    h.client.deposit(&id, &owner, &h.token, &5_000);
+
+    h.env.ledger().with_mut(|l| l.timestamp = 10_000);
+    // Allow at most 300 per 60-second rolling window.
+    h.client
+        .set_velocity_limit(&owner, &id, &h.token, &300, &60);
+
+    // Pre-flight check passes when within ceiling.
+    h.client.check_velocity_limit(&id, &h.token, &100);
+
+    // Execute 3 rapid micro-transactions of 100 each (hits ceiling of 300).
+    h.client.transfer(&owner, &id, &recipient, &h.token, &100);
+    h.client.transfer(&owner, &id, &recipient, &h.token, &100);
+    h.client.transfer(&owner, &id, &recipient, &h.token, &100);
+    assert_eq!(token_balance(&h, &recipient), 300);
+
+    // Next micro-transaction breaches velocity limit.
+    assert_eq!(
+        h.client.try_check_velocity_limit(&id, &h.token, &1),
+        Err(Ok(Error::VelocityExceeded))
+    );
+    assert_eq!(
+        h.client.try_transfer(&owner, &id, &recipient, &h.token, &1),
+        Err(Ok(Error::VelocityExceeded))
+    );
+    assert_eq!(token_balance(&h, &recipient), 300);
+
+    // Advance past the 60s rolling window: guardrail resets and allows spend.
+    h.env.ledger().with_mut(|l| l.timestamp = 10_060);
+    h.client.check_velocity_limit(&id, &h.token, &150);
+    h.client.transfer(&owner, &id, &recipient, &h.token, &150);
+    assert_eq!(token_balance(&h, &recipient), 450);
+}
