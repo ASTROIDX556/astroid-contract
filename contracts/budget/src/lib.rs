@@ -131,7 +131,7 @@ use astroid_shared::constants::{
 use astroid_shared::errors::{BudgetError, Error};
 use astroid_shared::events::ContractEvent;
 use astroid_shared::math::{
-    calculate_budget_rollover, safe_add, safe_mul, safe_percentage, safe_sub,
+    calculate_budget_rollover, checked_add_spend, safe_add, safe_mul, safe_percentage, safe_sub,
 };
 use astroid_shared::types::ResourceState;
 use astroid_shared::validation::{
@@ -1012,8 +1012,8 @@ impl BudgetContract {
 
         // Check if within limit (accounting for any rollover credit)
         let capacity = Self::asset_capacity(&asset_budget)?;
-        let new_spent =
-            safe_add(asset_budget.spent, amount).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
+        let new_spent = astroid_shared::math::checked_add_spend(asset_budget.spent, amount)
+            .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         if new_spent > capacity {
             return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
         }
@@ -1093,7 +1093,7 @@ impl BudgetContract {
             // Same ceiling as the single-leg path: the base limit plus any
             // rollover credit banked from earlier windows. Checking against
             // the bare limit refused spends `check_and_record_spend` accepts.
-            let new_spent = safe_add(asset_budget.spent, spend.amount)
+            let new_spent = astroid_shared::math::checked_add_spend(asset_budget.spent, spend.amount)
                 .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
             if new_spent > Self::asset_capacity(&asset_budget)? {
                 return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
@@ -1842,6 +1842,7 @@ impl BudgetInterface for BudgetContract {
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_active(&budget)?;
         Self::require_started(&env, &budget)?;
+        Self::require_not_expired(&env, &budget).map_err(BudgetError::from)?;
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
         let capacity = safe_add(budget.limit, budget.rollover_credit)
             .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;

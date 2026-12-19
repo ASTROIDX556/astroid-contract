@@ -133,7 +133,7 @@ use astroid_shared::ensure;
 use astroid_shared::errors::Error;
 use astroid_shared::events::{self, ContractEvent, UpgradeAudit};
 use astroid_shared::types::{ModuleId, ModuleInfo, ModuleKind};
-use astroid_shared::validation::{require_non_empty, require_valid_wasm_hash};
+use astroid_shared::validation::require_non_empty;
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, vec, Address, BytesN, Env, String, Vec,
 };
@@ -165,7 +165,7 @@ pub const MAX_VERIFIED_LOOKBACK: u32 = 32;
 /// per organization/module in persistent storage.
 #[contracttype]
 #[derive(Clone)]
-enum DataKey {
+pub enum DataKey {
     /// Protocol admin (instance).
     Admin,
     /// Authorized multi-admin principals (instance).
@@ -489,11 +489,161 @@ impl RegistryContract {
         let mut admins = Vec::new(&env);
         admins.push_back(admin.clone());
         env.storage().instance().set(&DataKey::Admins, &admins);
-        env.storage()
-            .instance()
-            .extend_ttl(PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        Self::extend_instance_ttl(&env);
         events::emit(&env, events::topic::REGISTRY, symbol_short!("init"), admin);
         Ok(())
+    }
+
+    pub fn extend_storage_ttl(env: &Env, key: &DataKey) {
+        env.storage().persistent().extend_ttl(key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+
+    fn extend_instance_ttl(env: &Env) {
+        env.storage().instance().extend_ttl(PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+
+    fn bump(env: &Env, key: &DataKey) {
+        env.storage().persistent().extend_ttl(key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+
+    fn clear_module_version(env: &Env, org: &String, kind: ModuleKind) {
+        let key = DataKey::ModuleVersion(org.clone(), kind);
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().remove(&key);
+        }
+    }
+
+    fn check_frozen(env: &Env) -> Result<(), Error> {
+        if env.storage().instance().get(&DataKey::Frozen).unwrap_or(false) {
+            return Err(Error::RegistryFrozen);
+        }
+        Ok(())
+    }
+
+    fn require_admin(env: &Env, caller: &Address) -> Result<(), Error> {
+        if !Self::is_admin(env, caller) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn is_admin(env: &Env, caller: &Address) -> bool {
+        let admins: Vec<Address> = env.storage().instance().get(&DataKey::Admins).unwrap();
+        admins.contains(caller)
+    }
+
+    fn require_root_owner(env: &Env, caller: &Address, org: &String) -> Result<Address, Error> {
+        let owner: Address = env.storage().persistent().get(&DataKey::Org(org.clone())).ok_or(Error::NotFound)?;
+        if caller != owner && !Self::is_admin(env, caller) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(owner)
+    }
+
+    fn require_module_permission(env: &Env, caller: &Address, org: &String, kind: ModuleKind) -> Result<(), Error> {
+        if Self::is_admin(env, caller) { return Ok(()); }
+        let owner: Address = env.storage().persistent().get(&DataKey::Org(org.clone())).ok_or(Error::NotFound)?;
+        if caller == owner { return Ok(()); }
+        let role = Self::effective_role(env, org, caller).ok_or(Error::Unauthorized)?;
+        if !role.may_manage(kind) { return Err(Error::Unauthorized); }
+        Ok(())
+    }
+
+    fn effective_role(env: &Env, org: &String, account: &Address) -> Option<RegistryRole> {
+        if let Some(owner) = env.storage().persistent().get::<_, Address>(&DataKey::Org(org.clone())) {
+            if account == &owner { return Some(RegistryRole::Owner); }
+        }
+        env.storage().persistent().get(&DataKey::OrgRole(org.clone(), account.clone()))
+    }
+
+    fn is_contract_address(addr: &Address) -> bool {
+        addr.contract_id().is_ok()
+    }
+
+    fn check_wallet_module_hook(env: &Env, address: &Address) -> Result<(), Error> {
+        if let Some(hook) = env.storage().instance().get::<_, Address>(&DataKey::WalletUpgradeHook) {
+             if address == &hook { return Ok(()); }
+        }
+        if !WalletClient::new(env, address).is_wallet() { return Err(Error::InvalidAddress); }
+        Ok(())
+    }
+
+    fn is_wasm_approved(env: Env, kind: ModuleKind, hash: BytesN<32>) -> bool {
+        env.storage().persistent().get(&DataKey::ApprovedWasm(kind, hash)).unwrap_or(false)
+    }
+
+    fn append_audit(env: &Env, action: UpgradeAction, audit: &UpgradeAudit) {
+        let mut log: Vec<UpgradeAuditRecord> = env.storage().instance().get(&DataKey::UpgradeAuditLog).unwrap_or(Vec::new(env));
+        if log.len() >= MAX_UPGRADE_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(UpgradeAuditRecord { action, audit: audit.clone() });
+        env.storage().instance().set(&DataKey::UpgradeAuditLog, &log);
+    }
+
+    fn pending_proposal(env: &Env, kind: &ModuleKind) -> Option<UpgradeProposal> {
+        env.storage().persistent().get(&DataKey::UpgradeProposal(kind.clone()))
+    }
+
+    fn upgrade_log(env: &Env) -> Vec<UpgradeAuditRecord> {
+        env.storage().instance().get(&DataKey::UpgradeAuditLog).unwrap_or(Vec::new(env))
+    }
+
+    fn read_version(env: &Env, kind: ModuleKind, version: u32) -> Option<VersionRecord> {
+        if let Some(record) = env.storage().persistent().get::<_, VersionRecord>(&DataKey::VersionRecord(kind, version)) {
+            return Some(record);
+        }
+        env.storage().persistent().get::<_, Address>(&DataKey::Version(kind, version)).map(|addr| VersionRecord {
+            address: addr,
+            hash: BoundHash::Unbound,
+        })
+    }
+
+    fn plan_upgrade(env: &Env, org: &String, kind: ModuleKind, to: u32) -> Result<UpgradePlan, Error> {
+        let record = Self::read_version(env, kind, to).ok_or(Error::NotFound)?;
+        let hash = match record.hash {
+            BoundHash::Bound(h) => h,
+            BoundHash::Unbound => return Err(Error::InvalidInput),
+        };
+        if !Self::is_wasm_approved(env.clone(), kind, hash.clone()) { return Err(Error::Unauthorized); }
+        if !Self::is_contract_address(&record.address) { return Err(Error::InvalidInput); }
+        let current_addr: Address = env.storage().persistent().get(&DataKey::Module(org.clone(), kind)).ok_or(Error::NotFound)?;
+        if current_addr == record.address { return Err(Error::CircularUpgrade); }
+        let from: u32 = env.storage().persistent().get(&DataKey::ModuleVersion(org.clone(), kind)).unwrap_or(0);
+        if to <= from { return Err(Error::InvalidUpgradePath); }
+        Ok(UpgradePlan { from_version: from, to_version: to, address: record.address, hash })
+    }
+
+    fn resolve_upgrade_target(env: &Env, org: &String, kind: ModuleKind, to: u32, current: Option<Address>) -> Result<UpgradePlan, Error> {
+        let record = Self::read_version(env, kind, to).ok_or(Error::NotFound)?;
+        let hash = match record.hash {
+            BoundHash::Bound(h) => h,
+            BoundHash::Unbound => return Err(Error::InvalidInput),
+        };
+        if !Self::is_wasm_approved(env.clone(), kind, hash.clone()) { return Err(Error::Unauthorized); }
+        if !Self::is_contract_address(&record.address) { return Err(Error::InvalidInput);
+        }
+        let from: u32 = env.storage().persistent().get(&DataKey::ModuleVersion(org.clone(), kind)).unwrap_or(0);
+        if let Some(curr) = current {
+            if curr == record.address { return Err(Error::CircularUpgrade); }
+            if to <= from { return Err(Error::InvalidUpgradePath); }
+        }
+        Ok(UpgradePlan { from_version: from, to_version: to, address: record.address, hash })
+    }
+
+    fn plan_registry_upgrade(env: &Env, hash: &BytesN<32>) -> Result<RegistryUpgradePlan, Error> {
+        let latest: u32 = env.storage().persistent().get(&DataKey::LatestVersion(ModuleKind::Organization)).unwrap_or(0);
+        for v in (1..=latest).rev().take(MAX_UPGRADE_SCAN as usize) {
+            if let Some(record) = Self::read_version(env, ModuleKind::Organization, v) {
+                if let BoundHash::Bound(ref h) = record.hash {
+                    if h == hash {
+                        let from: u32 = env.storage().instance().get(&DataKey::RegistryVersion).unwrap_or(0);
+                        return Ok(RegistryUpgradePlan { from_version: from, to_version: v, wasm_hash: hash.clone() });
+                    }
+                }
+            }
+        }
+        Err(Error::NotFound)
     }
 
     /// Register an organization and its owner. Admin-gated.
@@ -512,6 +662,7 @@ impl RegistryContract {
         }
         env.storage().persistent().set(&key, &owner);
         Self::bump(&env, &key);
+        Self::extend_instance_ttl(&env);
         events::emit_for(
             &env,
             events::topic::ORG,
@@ -543,6 +694,7 @@ impl RegistryContract {
         }
         env.storage().persistent().set(&key, &new_owner);
         Self::bump(&env, &key);
+        Self::extend_instance_ttl(&env);
         astroid_shared::events::publish(
             &env,
             ContractEvent::OrgOwnerChanged {
@@ -601,6 +753,7 @@ impl RegistryContract {
         );
         env.storage().persistent().set(&key, &address);
         Self::bump(&env, &key);
+        Self::extend_instance_ttl(&env);
         // A (re)registration points at a fresh implementation, so any prior
         // deprecation flag must not carry over and block the new address, and
         // the module's version pin starts over: the recorded upgrade path
@@ -648,6 +801,7 @@ impl RegistryContract {
         let dkey = DataKey::ModuleDeprecated(org.clone(), kind);
         env.storage().persistent().set(&dkey, &true);
         Self::bump(&env, &dkey);
+        Self::extend_instance_ttl(&env);
         events::emit(
             &env,
             events::topic::MODULE,
@@ -673,6 +827,7 @@ impl RegistryContract {
         let dkey = DataKey::ModuleDeprecated(org.clone(), kind);
         env.storage().persistent().set(&dkey, &false);
         Self::bump(&env, &dkey);
+        Self::extend_instance_ttl(&env);
         events::emit(
             &env,
             events::topic::MODULE,
@@ -684,9 +839,11 @@ impl RegistryContract {
 
     /// Read a module's deprecation status (false when never flagged).
     pub fn is_module_deprecated(env: Env, org: String, kind: ModuleKind) -> bool {
+        let key = DataKey::ModuleDeprecated(org, kind);
+        Self::bump(&env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::ModuleDeprecated(org, kind))
+            .get(&key)
             .unwrap_or(false)
     }
 
@@ -694,9 +851,15 @@ impl RegistryContract {
     /// Intended for legacy migrations and admin tooling that must still reach a
     /// deprecated implementation.
     pub fn get_module_address(env: Env, org: String, kind: ModuleKind) -> Result<Address, Error> {
+        let key = DataKey::Module(org.clone(), kind);
+        Self::extend_storage_ttl(&env, &key);
+        let k2 = DataKey::ModuleDeprecated(org.clone(), kind);
+        Self::extend_storage_ttl(&env, &k2);
+        let key = DataKey::Module(org, kind);
+        Self::bump(&env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::Module(org, kind))
+            .get(&key)
             .ok_or(Error::NotFound)
     }
 
@@ -802,6 +965,12 @@ impl RegistryContract {
     /// record is stored for them, so callers see the effective permission
     /// rather than a storage detail.
     pub fn get_role(env: Env, org: String, account: Address) -> Option<RegistryRole> {
+        let rkey = DataKey::OrgRole(org.clone(), account.clone());
+        Self::extend_storage_ttl(&env, &rkey);
+        let okey = DataKey::Org(org.clone());
+        Self::extend_storage_ttl(&env, &okey);
+        let key = DataKey::OrgRole(org.clone(), account.clone());
+        Self::bump(&env, &key);
         Self::effective_role(&env, &org, &account)
     }
 
@@ -991,7 +1160,7 @@ impl RegistryContract {
         require_valid_wasm_hash(&env, &wasm_hash)?;
         ensure!(
             Self::is_contract_address(&address),
-            Error::InvalidUpgradeAddress
+            Error::InvalidAddress
         );
 
         // Downgrade protection: strictly newer versions only.
@@ -1036,18 +1205,18 @@ impl RegistryContract {
             recorded_at: env.ledger().timestamp(),
         };
         Self::append_audit(&env, UpgradeAction::Proposed, &audit_log);
-        events::upgrade_proposed(&env, kind, version, &wasm_hash);
-        events::publish(&env, ContractEvent::UpgradeProposed { audit: audit_log });
+        astroid_shared::events::publish(
+            &env,
+            ContractEvent::UpgradeProposed { proposal: proposal.clone() },
+        );
+        events::emit(
+            &env,
+            events::topic::VERSION,
+            symbol_short!("propose"),
+            (kind, version, address),
+        );
         Ok(())
     }
-
-    /// Commit a pending upgrade proposal: record the proposed address in the
-    /// version table, approve the proposed Wasm hash for the kind, clear the
-    /// pending record and emit `UpgradeCommitted`.
-    ///
-    /// Committing is the higher-bar side of the flow and is admin-gated. All of
-    /// the proposal's validation is re-checked at commit time so nothing that
-    /// became invalid while the proposal was pending can slip through:
     /// - the proposal must exist for the kind ([`Error::NotFound`]) and must
     ///   not have expired (a matured proposal stays refuseable forever);
     /// - `version` must still be strictly greater than the latest registered
@@ -1221,6 +1390,8 @@ impl RegistryContract {
 
     /// Look up a specific implementation version.
     pub fn get_version(env: Env, kind: ModuleKind, version: u32) -> Result<Address, Error> {
+        let key = DataKey::VersionRecord(kind, version);
+        Self::bump(&env, &key);
         Ok(Self::read_version(&env, kind, version)
             .ok_or(Error::NotFound)?
             .address)
@@ -1390,11 +1561,43 @@ impl RegistryContract {
         require_non_empty(&org)?;
         caller.require_auth();
         Self::require_module_permission(&env, &caller, &org, kind)?;
-        // Registration may create the record or replace one; either way the
-        // version path is validated against the current pointer when there is
-        // one, so a repoint can never walk backwards.
-        let current: Option<Address> = env
+        let current = env
             .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::Module(org.clone(), kind));
+        let plan = Self::resolve_upgrade_target(&env, &org, kind, version, current)?;
+        if kind == ModuleKind::Wallet {
+            Self::check_wallet_module_hook(&env, &plan.address)?;
+        }
+        let key = DataKey::Module(org.clone(), kind);
+        env.storage().persistent().set(&key, &plan.address);
+        Self::bump(&env, &key);
+        let vkey = DataKey::ModuleVersion(org.clone(), kind);
+        env.storage().persistent().set(&vkey, &plan.to_version);
+        Self::bump(&env, &vkey);
+        let dkey = DataKey::ModuleDeprecated(org.clone(), kind);
+        if env.storage().persistent().has(&dkey) {
+            env.storage().persistent().remove(&dkey);
+        }
+        astroid_shared::events::publish(
+            &env,
+            ContractEvent::RegistryModuleUpgraded {
+                org: org.clone(),
+                kind,
+                from_version: plan.from_version,
+                to_version: plan.to_version,
+                address: plan.address.clone(),
+                wasm_hash: plan.hash.clone(),
+            },
+        );
+        events::emit(
+            &env,
+            events::topic::MODULE,
+            symbol_short!("upgrade"),
+            (org, kind, plan.to_version),
+        );
+        Ok(plan.to_version)
+    }
             .persistent()
             .get(&DataKey::Module(org.clone(), kind));
         let existed = current.is_some();
