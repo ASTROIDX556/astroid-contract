@@ -5667,8 +5667,8 @@ fn register_policy_emits_policy_created_event() {
     let events = e.events().all();
     let policy_created_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
-        if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
-            if sym.to_string(&e).to_string() == "PolicyCreated" {
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::short("PolicyCreated") {
                 let (evt_policy_id, evt_owner): (String, Address) = data.clone().into_val(&e);
                 return evt_policy_id == policy_id && evt_owner == owner;
             }
@@ -5705,8 +5705,8 @@ fn set_enabled_emits_policy_modified_event() {
     let events = e.events().all();
     let policy_modified_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
-        if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
-            if sym.to_string(&e).to_string() == "PolicyModified" {
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::short("PolicyModified") {
                 let (evt_policy_id, action, modified_by): (String, Symbol, Address) =
                     data.clone().into_val(&e);
                 return evt_policy_id == policy_id && modified_by == owner;
@@ -5746,8 +5746,8 @@ fn set_allowance_emits_policy_threshold_updated_event() {
     let events = e.events().all();
     let threshold_updated_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
-        if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
-            if sym.to_string(&e).to_string() == "PolicyThresholdUpdated" {
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::short("PolicyThresholdUpdated") {
                 let (evt_policy_id, evt_asset, old_limit, new_limit, evt_updated_by): (
                     String,
                     Address,
@@ -5799,8 +5799,8 @@ fn remove_allowance_emits_policy_revoked_event() {
     let events = e.events().all();
     let policy_revoked_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
-        if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
-            if sym.to_string(&e).to_string() == "PolicyRevoked" {
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::short("PolicyRevoked") {
                 let (evt_policy_id, item_type, _item_id, evt_revoked_by): (
                     String,
                     Symbol,
@@ -5846,8 +5846,8 @@ fn set_transfer_window_emits_policy_modified_event() {
     let events = e.events().all();
     let policy_modified_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
-        if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
-            if sym.to_string(&e).to_string() == "PolicyModified" {
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::short("PolicyModified") {
                 let (evt_policy_id, action, modified_by): (String, Symbol, Address) =
                     data.clone().into_val(&e);
                 return evt_policy_id == policy_id && modified_by == owner;
@@ -5884,14 +5884,14 @@ fn set_rule_combination_strategy_emits_policy_modified_event() {
     client.set_rule_combination_strategy(
         &owner,
         &policy_id,
-        &PolicyCombinationStrategy::AllMustAllow,
+        &PolicyCombinationStrategy::All,
     );
 
     let events = e.events().all();
     let policy_modified_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
-        if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
-            if sym.to_string(&e).to_string() == "PolicyModified" {
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::short("PolicyModified") {
                 let (evt_policy_id, _action, modified_by): (String, Symbol, Address) =
                     data.clone().into_val(&e);
                 return evt_policy_id == policy_id && modified_by == owner;
