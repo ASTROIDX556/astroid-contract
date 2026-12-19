@@ -738,6 +738,12 @@ impl Error {
     /// `INSUFFICIENT_WEIGHT` (90).
     #[allow(non_upper_case_globals)]
     pub const QUORUM_NOT_MET: Error = Error::QuorumNotMet;
+
+    /// VELOCITY_EXCEEDED (Issue #588): named constant for
+    /// [`Error::VelocityLimitExceeded`] (27), returned when an agent's rolling
+    /// spending velocity breaches the wallet's configured guardrail.
+    #[allow(non_upper_case_globals)]
+    pub const VelocityExceeded: Error = Error::VelocityLimitExceeded;
 }
 
 /// Budget spend errors, kept separate from the protocol-wide error enum so
