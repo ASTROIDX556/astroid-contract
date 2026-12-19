@@ -475,10 +475,7 @@ pub enum ContractEvent {
         new_window_start: u64,
     },
     /// A policy was created with initial configuration.
-    PolicyCreated {
-        policy_id: String,
-        owner: Address,
-    },
+    PolicyCreated { policy_id: String, owner: Address },
     /// A policy's rule or configuration was modified.
     PolicyModified {
         policy_id: String,
@@ -842,10 +839,8 @@ pub fn publish(env: &Env, event: ContractEvent) {
             );
         }
         ContractEvent::PolicyCreated { policy_id, owner } => {
-            env.events().publish(
-                (Symbol::new(env, "PolicyCreated"),),
-                (policy_id, owner),
-            );
+            env.events()
+                .publish((Symbol::new(env, "PolicyCreated"),), (policy_id, owner));
         }
         ContractEvent::PolicyModified {
             policy_id,

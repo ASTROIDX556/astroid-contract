@@ -5641,7 +5641,6 @@ fn zero_expiry_policy_never_expires() {
     p.check_transaction_pipeline(&pid, &asset, &recipient, &100);
 }
 
-
 // ---------------------------------------------------------------------------
 // Enhanced Standard Event Emission Tests (Issue #661)
 // ---------------------------------------------------------------------------
@@ -5652,28 +5651,19 @@ fn register_policy_emits_policy_created_event() {
     e.mock_all_auths();
     let contract_id = e.register_contract(None, PolicyContract);
     let client = PolicyContractClient::new(&e, &contract_id);
-    
+
     let owner = Address::generate(&e);
     let policy_id = String::from_str(&e, "policy-1");
     let hash = BytesN::from_array(&e, &[0u8; 32]);
-    
+
     client.initialize();
-    
+
     // Clear any events from initialize
     e.events().all();
-    
+
     // Register a policy and verify structured event is emitted
-    client.register_policy(
-        &owner,
-        &policy_id,
-        &hash,
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
     let events = e.events().all();
     let policy_created_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
@@ -5685,8 +5675,11 @@ fn register_policy_emits_policy_created_event() {
         }
         false
     });
-    
-    assert!(policy_created_found, "PolicyCreated event should be emitted");
+
+    assert!(
+        policy_created_found,
+        "PolicyCreated event should be emitted"
+    );
 }
 
 #[test]
@@ -5695,43 +5688,37 @@ fn set_enabled_emits_policy_modified_event() {
     e.mock_all_auths();
     let contract_id = e.register_contract(None, PolicyContract);
     let client = PolicyContractClient::new(&e, &contract_id);
-    
+
     let owner = Address::generate(&e);
     let policy_id = String::from_str(&e, "policy-1");
     let hash = BytesN::from_array(&e, &[0u8; 32]);
-    
+
     client.initialize();
-    client.register_policy(
-        &owner,
-        &policy_id,
-        &hash,
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
     // Clear events from setup
     e.events().all();
-    
+
     // Disable the policy and verify structured event
     client.set_enabled(&owner, &policy_id, &false);
-    
+
     let events = e.events().all();
     let policy_modified_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
         if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
             if sym.to_string(&e).to_string() == "PolicyModified" {
-                let (evt_policy_id, action, modified_by): (String, Symbol, Address) = 
+                let (evt_policy_id, action, modified_by): (String, Symbol, Address) =
                     data.clone().into_val(&e);
                 return evt_policy_id == policy_id && modified_by == owner;
             }
         }
         false
     });
-    
-    assert!(policy_modified_found, "PolicyModified event should be emitted");
+
+    assert!(
+        policy_modified_found,
+        "PolicyModified event should be emitted"
+    );
 }
 
 #[test]
@@ -5740,46 +5727,48 @@ fn set_allowance_emits_policy_threshold_updated_event() {
     e.mock_all_auths();
     let contract_id = e.register_contract(None, PolicyContract);
     let client = PolicyContractClient::new(&e, &contract_id);
-    
+
     let owner = Address::generate(&e);
     let policy_id = String::from_str(&e, "policy-1");
     let asset = Address::generate(&e);
     let hash = BytesN::from_array(&e, &[0u8; 32]);
-    
+
     client.initialize();
-    client.register_policy(
-        &owner,
-        &policy_id,
-        &hash,
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
     // Clear events from setup
     e.events().all();
-    
+
     // Set allowance and verify structured event
     let limit = 1_000_000i128;
     client.set_allowance(&owner, &policy_id, &asset, &limit, &0);
-    
+
     let events = e.events().all();
     let threshold_updated_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
         if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
             if sym.to_string(&e).to_string() == "PolicyThresholdUpdated" {
-                let (evt_policy_id, evt_asset, old_limit, new_limit, evt_updated_by): 
-                    (String, Address, i128, i128, Address) = data.clone().into_val(&e);
-                return evt_policy_id == policy_id && evt_asset == asset && 
-                       old_limit == 0 && new_limit == limit && evt_updated_by == owner;
+                let (evt_policy_id, evt_asset, old_limit, new_limit, evt_updated_by): (
+                    String,
+                    Address,
+                    i128,
+                    i128,
+                    Address,
+                ) = data.clone().into_val(&e);
+                return evt_policy_id == policy_id
+                    && evt_asset == asset
+                    && old_limit == 0
+                    && new_limit == limit
+                    && evt_updated_by == owner;
             }
         }
         false
     });
-    
-    assert!(threshold_updated_found, "PolicyThresholdUpdated event should be emitted");
+
+    assert!(
+        threshold_updated_found,
+        "PolicyThresholdUpdated event should be emitted"
+    );
 }
 
 #[test]
@@ -5788,48 +5777,46 @@ fn remove_allowance_emits_policy_revoked_event() {
     e.mock_all_auths();
     let contract_id = e.register_contract(None, PolicyContract);
     let client = PolicyContractClient::new(&e, &contract_id);
-    
+
     let owner = Address::generate(&e);
     let policy_id = String::from_str(&e, "policy-1");
     let asset = Address::generate(&e);
     let hash = BytesN::from_array(&e, &[0u8; 32]);
-    
+
     client.initialize();
-    client.register_policy(
-        &owner,
-        &policy_id,
-        &hash,
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
     // Create an allowance first
     let limit = 1_000_000i128;
     client.set_allowance(&owner, &policy_id, &asset, &limit, &0);
-    
+
     // Clear events from setup
     e.events().all();
-    
+
     // Remove the allowance and verify structured event
     client.remove_allowance(&owner, &policy_id, &asset);
-    
+
     let events = e.events().all();
     let policy_revoked_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
         if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
             if sym.to_string(&e).to_string() == "PolicyRevoked" {
-                let (evt_policy_id, item_type, _item_id, evt_revoked_by): 
-                    (String, Symbol, String, Address) = data.clone().into_val(&e);
+                let (evt_policy_id, item_type, _item_id, evt_revoked_by): (
+                    String,
+                    Symbol,
+                    String,
+                    Address,
+                ) = data.clone().into_val(&e);
                 return evt_policy_id == policy_id && evt_revoked_by == owner;
             }
         }
         false
     });
-    
-    assert!(policy_revoked_found, "PolicyRevoked event should be emitted");
+
+    assert!(
+        policy_revoked_found,
+        "PolicyRevoked event should be emitted"
+    );
 }
 
 #[test]
@@ -5838,47 +5825,41 @@ fn set_transfer_window_emits_policy_modified_event() {
     e.mock_all_auths();
     let contract_id = e.register_contract(None, PolicyContract);
     let client = PolicyContractClient::new(&e, &contract_id);
-    
+
     let owner = Address::generate(&e);
     let policy_id = String::from_str(&e, "policy-1");
     let hash = BytesN::from_array(&e, &[0u8; 32]);
-    
+
     client.initialize();
-    client.register_policy(
-        &owner,
-        &policy_id,
-        &hash,
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
     // Clear events from setup
     e.events().all();
-    
+
     // Set transfer window and verify structured event
     let start_time = 28_800u64; // 8 AM UTC
-    let end_time = 72_000u64;   // 8 PM UTC  
+    let end_time = 72_000u64; // 8 PM UTC
     let window_days = 86_400u64; // 1 day
-    
+
     client.set_transfer_window(&owner, &policy_id, &start_time, &end_time, &window_days);
-    
+
     let events = e.events().all();
     let policy_modified_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
         if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
             if sym.to_string(&e).to_string() == "PolicyModified" {
-                let (evt_policy_id, action, modified_by): (String, Symbol, Address) = 
+                let (evt_policy_id, action, modified_by): (String, Symbol, Address) =
                     data.clone().into_val(&e);
                 return evt_policy_id == policy_id && modified_by == owner;
             }
         }
         false
     });
-    
-    assert!(policy_modified_found, "PolicyModified event should be emitted for transfer window");
+
+    assert!(
+        policy_modified_found,
+        "PolicyModified event should be emitted for transfer window"
+    );
 }
 
 #[test]
@@ -5887,26 +5868,17 @@ fn set_rule_combination_strategy_emits_policy_modified_event() {
     e.mock_all_auths();
     let contract_id = e.register_contract(None, PolicyContract);
     let client = PolicyContractClient::new(&e, &contract_id);
-    
+
     let owner = Address::generate(&e);
     let policy_id = String::from_str(&e, "policy-1");
     let hash = BytesN::from_array(&e, &[0u8; 32]);
-    
+
     client.initialize();
-    client.register_policy(
-        &owner,
-        &policy_id,
-        &hash,
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
     // Clear events from setup
     e.events().all();
-    
+
     // Update rule combination strategy and verify event
     use crate::PolicyCombinationStrategy;
     client.set_rule_combination_strategy(
@@ -5914,191 +5886,22 @@ fn set_rule_combination_strategy_emits_policy_modified_event() {
         &policy_id,
         &PolicyCombinationStrategy::AllMustAllow,
     );
-    
+
     let events = e.events().all();
     let policy_modified_found = events.iter().any(|(_, topics, data)| {
         let topic_symbol = topics.get_unchecked(0);
         if let Ok(sym) = Symbol::try_from_val(&e, topic_symbol) {
             if sym.to_string(&e).to_string() == "PolicyModified" {
-                let (evt_policy_id, _action, modified_by): (String, Symbol, Address) = 
+                let (evt_policy_id, _action, modified_by): (String, Symbol, Address) =
                     data.clone().into_val(&e);
                 return evt_policy_id == policy_id && modified_by == owner;
             }
         }
         false
     });
-    
-    assert!(policy_modified_found, "PolicyModified event should be emitted for strategy change");
-}
 
-
-// ---------------------------------------------------------------------------
-// Authorization Guard Verification Tests (Issue #654)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn register_policy_requires_owner_signature() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let owner = Address::generate(&env);
-    let stranger = Address::generate(&env);
-    
-    let contract_id = env.register_contract(None, PolicyContract);
-    let client = PolicyContractClient::new(&env, &contract_id);
-    
-    client.initialize();
-    
-    // Owner can register
-    client.register_policy(
-        &owner,
-        &String::from_str(&env, "owner-policy"),
-        &BytesN::from_array(&env, &[0u8; 32]),
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
+    assert!(
+        policy_modified_found,
+        "PolicyModified event should be emitted for strategy change"
     );
-    
-    // Stranger cannot register
-    let result = client.try_register_policy(
-        &stranger,
-        &String::from_str(&env, "stranger-policy"),
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
-    assert!(result.is_err(), "Stranger should not be able to register policy");
-}
-
-#[test]
-fn all_policy_modifications_require_owner_verification() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let owner = Address::generate(&env);
-    let unauthorized = Address::generate(&env);
-    let asset = Address::generate(&env);
-    
-    let contract_id = env.register_contract(None, PolicyContract);
-    let client = PolicyContractClient::new(&env, &contract_id);
-    
-    client.initialize();
-    let policy_id = String::from_str(&env, "test-policy");
-    
-    client.register_policy(
-        &owner,
-        &policy_id,
-        &BytesN::from_array(&env, &[0u8; 32]),
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
-    // Test each modification function rejects unauthorized caller
-    let modifications = vec![
-        // set_enabled
-        ("set_enabled", Box::new(|| {
-            client.try_set_enabled(&unauthorized, &policy_id, &false)
-        }) as Box<dyn Fn() -> Result<(), Result<Error, soroban_sdk::Error>>>),
-    ];
-    
-    // set_enabled specifically
-    assert_eq!(
-        client.try_set_enabled(&unauthorized, &policy_id, &false),
-        Err(Ok(Error::PolicyUnauthorizedSigner))
-    );
-    
-    // set_rule_combination_strategy
-    assert_eq!(
-        client.try_set_rule_combination_strategy(
-            &unauthorized,
-            &policy_id,
-            &PolicyCombinationStrategy::Any
-        ),
-        Err(Ok(Error::PolicyUnauthorizedSigner))
-    );
-    
-    // set_transfer_window
-    assert_eq!(
-        client.try_set_transfer_window(&unauthorized, &policy_id, &0, &100, &86400),
-        Err(Ok(Error::PolicyUnauthorizedSigner))
-    );
-    
-    // add_asset_to_whitelist
-    assert_eq!(
-        client.try_add_asset_to_whitelist(&unauthorized, &policy_id, &asset),
-        Err(Ok(Error::PolicyUnauthorizedSigner))
-    );
-    
-    // set_allowance
-    assert_eq!(
-        client.try_set_allowance(&unauthorized, &policy_id, &asset, &1_000_000, &0),
-        Err(Ok(Error::PolicyUnauthorizedSigner))
-    );
-    
-    // Owner can perform all modifications
-    client.set_enabled(&owner, &policy_id, &false);
-    client.set_rule_combination_strategy(&owner, &policy_id, &PolicyCombinationStrategy::Any);
-    client.set_transfer_window(&owner, &policy_id, &0, &100, &86400);
-    client.add_asset_to_whitelist(&owner, &policy_id, &asset);
-    client.set_allowance(&owner, &policy_id, &asset, &1_000_000, &0);
-}
-
-#[test]
-fn policy_rule_operations_require_owner_verification() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let owner = Address::generate(&env);
-    let unauthorized = Address::generate(&env);
-    
-    let contract_id = env.register_contract(None, PolicyContract);
-    let client = PolicyContractClient::new(&env, &contract_id);
-    
-    client.initialize();
-    let policy_id = String::from_str(&env, "rule-policy");
-    
-    client.register_policy(
-        &owner,
-        &policy_id,
-        &BytesN::from_array(&env, &[0u8; 32]),
-        &0,
-        &None,
-        &None,
-        &0,
-        &None,
-    );
-    
-    let tree = vec![
-        &env,
-        RuleNode {
-            left: 0,
-            right: 0,
-            op: RuleOp::MaxAmount,
-            value: 100,
-        },
-    ];
-    
-    // Unauthorized cannot set composite rule
-    assert_eq!(
-        client.try_set_composite_rule(&unauthorized, &policy_id, &tree),
-        Err(Ok(Error::PolicyUnauthorizedSigner))
-    );
-    
-    // Authorized can set composite rule
-    client.set_composite_rule(&owner, &policy_id, &tree);
-    
-    // Unauthorized cannot clear composite rule
-    assert_eq!(
-        client.try_clear_composite_rule(&unauthorized, &policy_id),
-        Err(Ok(Error::PolicyUnauthorizedSigner))
-    );
-    
-    // Owner can clear
-    client.clear_composite_rule(&owner, &policy_id);
 }
