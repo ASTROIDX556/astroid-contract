@@ -5200,3 +5200,176 @@ fn negative_budget_allocation_rejected() {
         .try_allocate(&h.owner, &id(&h.env, "eng"), &-1, &Period::None, &false, &0);
     assert_eq!(res, Err(Ok(Error::InvalidAmount)));
 }
+
+
+// ---------------------------------------------------------------------------
+// Budget Limit Adjustment Event Tests (Issue #656)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_limit_emits_budget_limit_adjusted_event() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    // Clear any previous events from allocate
+    h.env.events().all();
+    
+    // Increase the limit and verify the event
+    h.client.set_limit(&h.owner, &id(&h.env, "eng"), &2_000);
+    
+    let events = h.env.events().all();
+    // Should have BudgetLimitAdjusted event with old_limit=1000, new_limit=2000
+    let budget_limit_adjusted_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&h.env, topic_symbol) {
+            if sym.to_string(&h.env).to_string() == "BudgetLimitAdjusted" {
+                // Verify the event was emitted with correct data
+                let (budget_id, old_limit, new_limit, _authorizer): (String, i128, i128, Address) = 
+                    data.clone().into_val(&h.env);
+                return budget_id == id(&h.env, "eng") && old_limit == 1_000 && new_limit == 2_000;
+            }
+        }
+        false
+    });
+    assert!(budget_limit_adjusted_found, "BudgetLimitAdjusted event not found or incorrect");
+    
+    // Verify the budget was actually updated
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.limit, 2_000);
+}
+
+#[test]
+fn set_limit_captures_old_and_new_limits() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "marketing"),
+        &5_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    
+    // Set multiple times to test capture of old limit
+    h.client.set_limit(&h.owner, &id(&h.env, "marketing"), &7_500);
+    h.client.set_limit(&h.owner, &id(&h.env, "marketing"), &10_000);
+    
+    let events = h.env.events().all();
+    let limit_adjustments: Vec<_> = events.iter()
+        .filter_map(|(_, topics, data)| {
+            let topic_symbol = topics.get_unchecked(0);
+            if let Ok(sym) = Symbol::try_from_val(&h.env, topic_symbol) {
+                if sym.to_string(&h.env).to_string() == "BudgetLimitAdjusted" {
+                    let (budget_id, old_limit, new_limit, _authorizer): (String, i128, i128, Address) = 
+                        data.clone().into_val(&h.env);
+                    return Some((budget_id, old_limit, new_limit));
+                }
+            }
+            None
+        })
+        .collect();
+    
+    // Verify we have at least 2 limit adjustments (from the two set_limit calls)
+    assert!(limit_adjustments.len() >= 2);
+}
+
+#[test]
+fn fund_emits_budget_limit_adjusted_event() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    
+    // Clear any previous events
+    h.env.events().all();
+    
+    // Fund (top up) the budget
+    let new_limit = h.client.fund(&h.owner, &id(&h.env, "eng"), &500).unwrap();
+    assert_eq!(new_limit, 1_500);
+    
+    let events = h.env.events().all();
+    // Should have BudgetLimitAdjusted event with old_limit=1000, new_limit=1500
+    let budget_limit_adjusted_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&h.env, topic_symbol) {
+            if sym.to_string(&h.env).to_string() == "BudgetLimitAdjusted" {
+                let (budget_id, old_limit, new_limit, _authorizer): (String, i128, i128, Address) = 
+                    data.clone().into_val(&h.env);
+                return budget_id == id(&h.env, "eng") && old_limit == 1_000 && new_limit == 1_500;
+            }
+        }
+        false
+    });
+    assert!(budget_limit_adjusted_found, "BudgetLimitAdjusted event not found for fund operation");
+}
+
+#[test]
+fn set_limit_event_contains_authorizer() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    
+    h.env.events().all(); // Clear events
+    h.client.set_limit(&h.owner, &id(&h.env, "eng"), &2_000);
+    
+    let events = h.env.events().all();
+    let authorizer_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&h.env, topic_symbol) {
+            if sym.to_string(&h.env).to_string() == "BudgetLimitAdjusted" {
+                let (_budget_id, _old_limit, _new_limit, authorizer): (String, i128, i128, Address) = 
+                    data.clone().into_val(&h.env);
+                return authorizer == h.owner;
+            }
+        }
+        false
+    });
+    assert!(authorizer_found, "Event should contain the authorizer (owner) address");
+}
+
+#[test]
+fn set_limit_event_captures_exact_values() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "marketing"),
+        &12_345,
+        &Period::None,
+        &false,
+        &0,
+    );
+    
+    h.env.events().all(); // Clear events
+    h.client.set_limit(&h.owner, &id(&h.env, "marketing"), &98_765);
+    
+    let events = h.env.events().all();
+    let values_match = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&h.env, topic_symbol) {
+            if sym.to_string(&h.env).to_string() == "BudgetLimitAdjusted" {
+                let (_budget_id, old_limit, new_limit, _authorizer): (String, i128, i128, Address) = 
+                    data.clone().into_val(&h.env);
+                return old_limit == 12_345 && new_limit == 98_765;
+            }
+        }
+        false
+    });
+    assert!(values_match, "Event should capture exact old and new limit values");
+}

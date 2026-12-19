@@ -457,6 +457,14 @@ pub enum ContractEvent {
         action: Symbol,
         amount: i128,
     },
+    /// A budget's spending limit was adjusted (`set_limit` or `fund` operations).
+    /// Carries the old and new limits so external monitoring can track the change.
+    BudgetLimitAdjusted {
+        budget_id: String,
+        old_limit: i128,
+        new_limit: i128,
+        authorizer: Address,
+    },
     /// A budget period rolled over: unspent allowance carried into the next period
     /// (or reset when rollover is disabled). This is the canonical rollover event
     /// off-chain consumers should index for period-boundary tracking.
@@ -783,6 +791,17 @@ pub fn publish(env: &Env, event: ContractEvent) {
             env.events().publish(
                 (Symbol::new(env, "BudgetUpdated"),),
                 (budget_id, action, amount),
+            );
+        }
+        ContractEvent::BudgetLimitAdjusted {
+            budget_id,
+            old_limit,
+            new_limit,
+            authorizer,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "BudgetLimitAdjusted"),),
+                (budget_id, old_limit, new_limit, authorizer),
             );
         }
         ContractEvent::BudgetRollover {
@@ -2093,6 +2112,29 @@ where
             budget_id: budget_id.clone(),
             action,
             amount,
+        },
+    );
+}
+
+/// Canonical `BudgetLimitAdjusted` builder for budget limit changes.
+/// 
+/// Emits a structured event whenever a budget's spending limit is modified
+/// (via `set_limit` or `fund`), capturing the old limit, new limit, and
+/// authorizer for external monitoring services and analytics listeners.
+pub fn budget_limit_adjusted(
+    env: &Env,
+    budget_id: &String,
+    old_limit: i128,
+    new_limit: i128,
+    authorizer: &Address,
+) {
+    publish(
+        env,
+        ContractEvent::BudgetLimitAdjusted {
+            budget_id: budget_id.clone(),
+            old_limit,
+            new_limit,
+            authorizer: authorizer.clone(),
         },
     );
 }
