@@ -702,6 +702,10 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const BUDGET_ROLLOVER_EXCEEDED: Error = Error::BudgetRolloverExceeded;
 
+    /// BUDGET_EXPIRED (Issue #455): named constant for [`Error::BudgetExpired`] (44).
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_EXPIRED: Error = Error::BudgetExpired;
+
     /// BUDGET_EXCEEDED (Issue #455): named constant for [`Error::BudgetLimitExceeded`] (49).
     #[allow(non_upper_case_globals)]
     pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
