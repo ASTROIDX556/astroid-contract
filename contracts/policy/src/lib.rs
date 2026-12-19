@@ -2077,7 +2077,7 @@ impl PolicyContract {
     /// | `amount <= 0`                               | [`Error::InvalidAmount`]  |
     /// | unknown `policy_id`                         | [`Error::NotFound`]       |
     /// | `amount > per_tx_limit`                     | [`Error::PolicyDenied`]   |
-    /// | today's spend + `amount` > `daily_limit`    | [`Error::BudgetLimitReached`] |
+    /// | today's spend + `amount` > `daily_limit`    | [`Error::BudgetDailyLimitExceeded`] |
     /// | the running total would overflow `i128`     | [`Error::Overflow`]       |
     ///
     /// An agent without a configured limit is not restricted by this gate; the
@@ -2692,7 +2692,10 @@ impl PolicyContract {
             if limit.daily_limit > 0 {
                 if new_spent > limit.daily_limit {
                     events_policy_violation(env, policy_id, "daily_limit_exceeded");
-                    return Err(Error::BudgetLimitExceeded);
+                    // A daily cap is a recurring window: the refusal clears at
+                    // the next UTC-day boundary, so it reports the dedicated
+                    // window-limit code rather than the generic budget breach.
+                    return Err(Error::BudgetDailyLimitExceeded);
                 }
                 remaining = checked_sub(limit.daily_limit, new_spent)?;
             }

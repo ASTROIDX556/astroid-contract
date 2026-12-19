@@ -555,7 +555,7 @@ fn batch_budget_exhaustion_mid_flow_reverts_every_leg() {
     let res = h
         .wallet
         .try_batch_execute_validated(&h.agent, &wallet_id, &actions);
-    assert_eq!(res, Err(Ok(Error::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(Error::BUDGET_TOTAL_EXCEEDED)));
     assert_eq!(h.wallet.balance(&wallet_id, &h.asset), balance_before);
     assert_eq!(token_balance(&h, &h.recipient), 0);
     assert_eq!(token_balance(&h, &second_recipient), 0);
@@ -635,7 +635,7 @@ fn budget_exhaustion_blocks_treasury_withdrawal() {
     let res = h
         .treasury
         .try_withdraw(&h.admin, &h.asset, &h.recipient, &1_000);
-    assert_eq!(res, Err(Ok(Error::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(Error::BUDGET_TOTAL_EXCEEDED)));
     assert_eq!(h.treasury.holding(&h.asset).total_out, 0);
     assert_eq!(token_balance(&h, &h.recipient), 0);
 }
