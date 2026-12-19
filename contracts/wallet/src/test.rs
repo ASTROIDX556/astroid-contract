@@ -323,8 +323,16 @@ fn unknown_wallet_fails_not_found() {
 fn standard_events_emitted() {
     let h = setup();
     let owner = Address::generate(&h.env);
+    let recipient = Address::generate(&h.env);
     let id = h.client.create_wallet(&owner);
     assert_event(&h.env, "WalletCreated");
+
+    mint(&h, &owner, 1_000);
+    h.client.deposit(&id, &owner, &h.token, &1_000);
+    assert_event(&h.env, "TransferExecuted");
+
+    h.client.transfer(&owner, &id, &recipient, &h.token, &250);
+    assert_event(&h.env, "TransferExecuted");
 
     h.client.freeze(&owner, &id);
     assert_event(&h.env, "WalletStateChanged");
