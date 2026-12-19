@@ -204,10 +204,17 @@ pub enum Error {
     AssetNotAuthorized = 43,
     /// The budget's window has closed: the ledger timestamp is at or past
     /// `expires_at`, or the active period has lapsed. The budget no longer
-    /// authorizes spend. Distinct from
-    /// [`BudgetError::BudgetNotActive`], which is the *not yet started* case.
+    /// authorizes spend. Distinct from [`Error::BudgetNotActive`], which is
+    /// the *not yet started* case.
     BudgetExpired = 44,
-    // 45 is held by [`BudgetError::BudgetNotActive`] (budget-only code).
+    /// BUDGET_NOT_ACTIVE: the budget has not started yet — the ledger
+    /// timestamp is before the scheduled `start_at`/`window_start` — so
+    /// nothing may be spent from it yet. The "not yet begun" counterpart to
+    /// [`Error::BudgetExpired`] ("already over"): an off-chain consumer can
+    /// tell an inactive window apart from a closed one and wait for the start
+    /// instead of treating the envelope as gone. Mirrored exactly by
+    /// [`BudgetError::BudgetNotActive`] (45).
+    BudgetNotActive = 45,
     /// INVALID_TIME_WINDOW: a budget's time window is malformed — an expiry at
     /// or before the current ledger timestamp or before the start, a `Custom`
     /// period with a zero-second interval, or a deficit policy on a period that
@@ -408,7 +415,7 @@ pub enum Error {
     /// emergency stop apart from an ordinary role failure.
     UnauthorizedCancellation = 95,
 
-    // --- Budget rollover (96) ---
+    // --- Budget rollover and window/total limits (96-98) ---
     /// BUDGET_ROLLOVER_EXCEEDED: a budget rollover would settle more periods
     /// than the protocol's bounded catch-up window permits, or would push the
     /// accumulated rollover credit past the effective cap in a single
@@ -417,13 +424,32 @@ pub enum Error {
     /// again. Code 96 is the next free slot after the escrow continuation band
     /// and is never reused.
     BudgetRolloverExceeded = 96,
+    /// BUDGET_DAILY_LIMIT_EXCEEDED: the spend would breach a *recurring
+    /// window's* limit — a daily (or weekly/monthly/custom-cadence) allowance,
+    /// or a per-asset limit that replenishes on its own window — rather than
+    /// drain the envelope for good. Nothing is spent; the refusal may clear
+    /// on its own at the next window boundary, so an agent's correct reaction
+    /// is to wait for the reset rather than to treat the budget as gone.
+    /// Distinct from [`Error::BudgetLimitExceeded`] (49), which stays the
+    /// published generic ceiling-breach code, and from
+    /// [`Error::BudgetTotalExceeded`] (98). Code 97 is the next free slot
+    /// after the rollover code and is never reused.
+    BudgetDailyLimitExceeded = 97,
+    /// BUDGET_TOTAL_EXCEEDED: the spend would exhaust a budget that does not
+    /// recur — a one-shot envelope with no window to replenish it — so the
+    /// remaining allocation is gone until the owner funds or raises the
+    /// limit. Nothing is spent. Distinct from
+    /// [`Error::BudgetDailyLimitExceeded`] (97): this refusal does not clear
+    /// with the passage of time. Code 98 is the next free slot and is never
+    /// reused.
+    BudgetTotalExceeded = 98,
 }
 
 impl Error {
     /// Every variant the protocol can report, in the order the enum declares
     /// them. The audit walks this list, so a variant added to (or removed from)
     /// the enum without a matching entry fails `error_code_table_is_frozen`.
-    pub const ALL: [Error; 79] = [
+    pub const ALL: [Error; 82] = [
         // --- Generic / lifecycle (1-6) ---
         Error::NotFound,
         Error::AlreadyExists,
@@ -462,6 +488,7 @@ impl Error {
         Error::BudgetArchived,
         Error::AssetNotAuthorized,
         Error::BudgetExpired,
+        Error::BudgetNotActive,
         Error::InvalidTimeWindow,
         Error::InvalidRolloverConfig,
         // --- Budget continued (48-49) ---
@@ -513,8 +540,10 @@ impl Error {
         Error::EmergencySweepUnauthorized,
         // --- Escrow continuation (95) ---
         Error::UnauthorizedCancellation,
-        // --- Budget rollover (96) ---
+        // --- Budget rollover and window/total limits (96-98) ---
         Error::BudgetRolloverExceeded,
+        Error::BudgetDailyLimitExceeded,
+        Error::BudgetTotalExceeded,
     ];
 
     /// The `u32` code this variant carries on the wire.
@@ -582,6 +611,7 @@ impl Error {
             Error::BudgetArchived => "BUDGET_ARCHIVED",
             Error::AssetNotAuthorized => "ASSET_NOT_AUTHORIZED",
             Error::BudgetExpired => "BUDGET_EXPIRED",
+            Error::BudgetNotActive => "BUDGET_NOT_ACTIVE",
             Error::InvalidTimeWindow => "INVALID_TIME_WINDOW",
             Error::InvalidRolloverConfig => "INVALID_ROLLOVER_CONFIG",
             // --- Budget continued (48-49) ---
@@ -634,8 +664,10 @@ impl Error {
             Error::EmergencySweepUnauthorized => "EMERGENCY_SWEEP_UNAUTHORIZED",
             // --- Escrow continuation (95-99) ---
             Error::UnauthorizedCancellation => "UNAUTHORIZED_CANCELLATION",
-            // --- Budget rollover (96) ---
+            // --- Budget rollover and window/total limits (96-98) ---
             Error::BudgetRolloverExceeded => "BUDGET_ROLLOVER_EXCEEDED",
+            Error::BudgetDailyLimitExceeded => "BUDGET_DAILY_LIMIT_EXCEEDED",
+            Error::BudgetTotalExceeded => "BUDGET_TOTAL_EXCEEDED",
         }
     }
 }
@@ -702,6 +734,25 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const BUDGET_ROLLOVER_EXCEEDED: Error = Error::BudgetRolloverExceeded;
 
+    /// BUDGET_NOT_ACTIVE: explicit name for [`Error::BudgetNotActive`] (45),
+    /// the scheduled-start denial. Mirrors
+    /// [`BudgetError::BUDGET_NOT_ACTIVE`] exactly.
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_NOT_ACTIVE: Error = Error::BudgetNotActive;
+
+    /// BUDGET_DAILY_LIMIT_EXCEEDED: explicit name for
+    /// [`Error::BudgetDailyLimitExceeded`] (97), the recurring-window breach
+    /// that clears at the next boundary. Mirrors
+    /// [`BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED`] exactly.
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_DAILY_LIMIT_EXCEEDED: Error = Error::BudgetDailyLimitExceeded;
+
+    /// BUDGET_TOTAL_EXCEEDED: explicit name for
+    /// [`Error::BudgetTotalExceeded`] (98), the one-shot envelope's absolute
+    /// depletion. Mirrors [`BudgetError::BUDGET_TOTAL_EXCEEDED`] exactly.
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_TOTAL_EXCEEDED: Error = Error::BudgetTotalExceeded;
+
     /// BUDGET_EXCEEDED (Issue #455): named constant for [`Error::BudgetLimitExceeded`] (49).
     #[allow(non_upper_case_globals)]
     pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
@@ -747,16 +798,18 @@ impl Error {
 }
 
 /// Budget spend errors, kept separate from the protocol-wide error enum so
-/// budget-specific timing errors do not exceed Soroban's 50-variant limit.
-/// Existing codes match [`Error`] exactly; code 45 is the new scheduled-start
-/// denial.
+/// budget-specific timing and window errors do not crowd the canonical table.
+/// Every code mirrors its [`Error`] counterpart exactly, including 45 — the
+/// scheduled-start denial, which now also has a canonical variant — and the
+/// window/total limit splits at 97/98.
 ///
 /// This table backs the budget's public spend-decision entrypoints
-/// (`check_and_record_spend` and `consume`) and the private `require_started`
-/// guard. Every variant except [`BudgetError::BudgetExceeded`] and
-/// [`BudgetError::BudgetNotActive`] is reached through [`From<Error>`], so the
-/// generic refusals the budget's shared helpers produce keep the exact wire
-/// value an off-chain consumer already decodes.
+/// (`check_and_record_spend`, `check_and_record_batch_spend` and `consume`)
+/// and the private `require_started` guard. Every variant except
+/// [`BudgetError::BudgetExceeded`] and [`BudgetError::BudgetNotActive`] is
+/// reached through [`From<Error>`], so the generic refusals the budget's
+/// shared helpers produce keep the exact wire value an off-chain consumer
+/// already decodes.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -801,11 +854,9 @@ pub enum BudgetError {
     BudgetExpired = 44,
     /// BUDGET_NOT_ACTIVE: the budget has not started yet — the ledger timestamp
     /// is before `starts_at` — so nothing may be spent. The "not yet begun"
-    /// counterpart to [`BudgetError::BudgetExpired`] ("already over"), and the
-    /// one code with no canonical [`Error`] equivalent: converting a
-    /// `BudgetError` back into an `Error` folds it onto
-    /// [`Error::BudgetExpired`], so a consumer that wants to tell the two apart
-    /// must decode this table directly.
+    /// counterpart to [`BudgetError::BudgetExpired`] ("already over"). Mirrors
+    /// the canonical [`Error::BudgetNotActive`] (45) exactly, so a consumer
+    /// can tell an inactive window from a closed one in either table.
     BudgetNotActive = 45,
     /// INVALID_TIME_WINDOW: the budget's time window is malformed (expiry not
     /// after now/start, zero-length custom interval, or a deficit policy on a
@@ -826,6 +877,22 @@ pub enum BudgetError {
     /// one transition (Issue #447). Mirrors [`Error::BudgetRolloverExceeded`]
     /// (96) exactly; 96 is the next free slot after the escrow continuation band.
     BudgetRolloverExceeded = 96,
+    /// BUDGET_DAILY_LIMIT_EXCEEDED: the spend would breach a recurring window's
+    /// limit — a daily/weekly/monthly/custom-cadence allowance, or a per-asset
+    /// limit that replenishes on its own window. The refusal clears at the
+    /// next boundary, so an agent should wait for the reset rather than treat
+    /// the envelope as gone. Mirrors [`Error::BudgetDailyLimitExceeded`] (97)
+    /// exactly. Distinct from [`BudgetError::BudgetLimitExceeded`] (49), the
+    /// published generic ceiling-breach code, and from
+    /// [`BudgetError::BudgetTotalExceeded`] (98).
+    BudgetDailyLimitExceeded = 97,
+    /// BUDGET_TOTAL_EXCEEDED: the spend would exhaust a budget that does not
+    /// recur — a one-shot envelope with no window to replenish it — so the
+    /// remaining allocation is gone until the owner funds or raises the limit.
+    /// Mirrors [`Error::BudgetTotalExceeded`] (98) exactly. Distinct from
+    /// [`BudgetError::BudgetDailyLimitExceeded`] (97): this refusal does not
+    /// clear with the passage of time.
+    BudgetTotalExceeded = 98,
 }
 
 impl BudgetError {
@@ -833,7 +900,7 @@ impl BudgetError {
     /// declares them. The audit walks this list, so a variant added to (or
     /// removed from) the enum without a matching entry fails
     /// `budget_error_table_is_frozen`.
-    pub const ALL: [BudgetError; 16] = [
+    pub const ALL: [BudgetError; 18] = [
         BudgetError::NotFound,
         BudgetError::Unauthorized,
         BudgetError::InvalidInput,
@@ -850,6 +917,8 @@ impl BudgetError {
         BudgetError::BudgetOverflow,
         BudgetError::BudgetLimitExceeded,
         BudgetError::BudgetRolloverExceeded,
+        BudgetError::BudgetDailyLimitExceeded,
+        BudgetError::BudgetTotalExceeded,
     ];
 
     /// The `u32` code this variant carries on the wire, identical to the value
@@ -881,6 +950,8 @@ impl BudgetError {
             BudgetError::BudgetOverflow => "BUDGET_OVERFLOW",
             BudgetError::BudgetLimitExceeded => "BUDGET_LIMIT_EXCEEDED",
             BudgetError::BudgetRolloverExceeded => "BUDGET_ROLLOVER_EXCEEDED",
+            BudgetError::BudgetDailyLimitExceeded => "BUDGET_DAILY_LIMIT_EXCEEDED",
+            BudgetError::BudgetTotalExceeded => "BUDGET_TOTAL_EXCEEDED",
         }
     }
 
@@ -914,6 +985,24 @@ impl BudgetError {
     #[allow(non_upper_case_globals)]
     pub const BUDGET_ROLLOVER_EXCEEDED: BudgetError = BudgetError::BudgetRolloverExceeded;
 
+    /// BUDGET_NOT_ACTIVE: explicit name for [`BudgetError::BudgetNotActive`]
+    /// (45), the scheduled-start denial.
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_NOT_ACTIVE: BudgetError = BudgetError::BudgetNotActive;
+
+    /// BUDGET_DAILY_LIMIT_EXCEEDED: explicit name for
+    /// [`BudgetError::BudgetDailyLimitExceeded`] (97), the recurring-window
+    /// breach that clears at the next boundary.
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_DAILY_LIMIT_EXCEEDED: BudgetError =
+        BudgetError::BudgetDailyLimitExceeded;
+
+    /// BUDGET_TOTAL_EXCEEDED: explicit name for
+    /// [`BudgetError::BudgetTotalExceeded`] (98), the one-shot envelope's
+    /// absolute depletion.
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_TOTAL_EXCEEDED: BudgetError = BudgetError::BudgetTotalExceeded;
+
     /// BUDGET_EXCEEDED (Issue #455): named constant for [`BudgetError::BudgetLimitExceeded`].
     #[allow(non_upper_case_globals)]
     pub const BUDGET_EXCEEDED: BudgetError = BudgetError::BudgetLimitExceeded;
@@ -932,8 +1021,8 @@ impl BudgetError {
 /// declaration order. Kept as a literal so a renumber or a reissued slot is
 /// caught by `budget_error_codes_are_frozen_and_unique` rather than passing
 /// silently.
-pub const BUDGET_ERROR_CODES: [u32; 16] =
-    [1, 3, 4, 11, 12, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 96];
+pub const BUDGET_ERROR_CODES: [u32; 18] =
+    [1, 3, 4, 11, 12, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 96, 97, 98];
 
 impl From<Error> for BudgetError {
     fn from(error: Error) -> Self {
@@ -948,11 +1037,14 @@ impl From<Error> for BudgetError {
             Error::BudgetArchived => Self::BudgetArchived,
             Error::AssetNotAuthorized => Self::AssetNotAuthorized,
             Error::BudgetExpired => Self::BudgetExpired,
+            Error::BudgetNotActive => Self::BudgetNotActive,
             Error::InvalidTimeWindow => Self::InvalidTimeWindow,
             Error::InvalidRolloverConfig => Self::InvalidRolloverConfig,
             Error::BudgetOverflow => Self::BudgetOverflow,
             Error::BudgetLimitExceeded => Self::BudgetLimitExceeded,
             Error::BudgetRolloverExceeded => Self::BudgetRolloverExceeded,
+            Error::BudgetDailyLimitExceeded => Self::BudgetDailyLimitExceeded,
+            Error::BudgetTotalExceeded => Self::BudgetTotalExceeded,
             Error::InvalidState => Self::InvalidInput,
             _ => Self::InvalidInput,
         }
@@ -971,12 +1063,15 @@ impl From<BudgetError> for Error {
             BudgetError::BudgetFrozen => Self::BudgetFrozen,
             BudgetError::BudgetArchived => Self::BudgetArchived,
             BudgetError::AssetNotAuthorized => Self::AssetNotAuthorized,
-            BudgetError::BudgetExpired | BudgetError::BudgetNotActive => Self::BudgetExpired,
+            BudgetError::BudgetExpired => Self::BudgetExpired,
+            BudgetError::BudgetNotActive => Self::BudgetNotActive,
             BudgetError::InvalidTimeWindow => Self::InvalidTimeWindow,
             BudgetError::InvalidRolloverConfig => Self::InvalidRolloverConfig,
             BudgetError::BudgetOverflow => Self::BudgetOverflow,
             BudgetError::BudgetLimitExceeded => Self::BudgetLimitExceeded,
             BudgetError::BudgetRolloverExceeded => Self::BudgetRolloverExceeded,
+            BudgetError::BudgetDailyLimitExceeded => Self::BudgetDailyLimitExceeded,
+            BudgetError::BudgetTotalExceeded => Self::BudgetTotalExceeded,
         }
     }
 }

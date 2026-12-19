@@ -4,8 +4,10 @@
 //!
 //! Enforces spending limits (PRD Doc 7 §Budget). Every spend calls
 //! [`BudgetContract::consume`], which debits the remaining allocation and
-//! reverts with [`Error::BudgetLimitReached`] when a spend would push spending past
-//! the limit. Budgets support periodic auto-reset windows (daily / weekly /
+//! reverts with [`BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED`] when a spend would
+//! push spending past a recurring window's limit, or with
+//! [`BudgetError::BUDGET_TOTAL_EXCEEDED`] when it would exhaust a one-shot
+//! envelope. Budgets support periodic auto-reset windows (daily / weekly /
 //! monthly), optional unspent-allowance rollover into the next period, an
 //! expiration timestamp after which consumption is rejected, freezing,
 //! archiving and moving allocation between two budgets.
@@ -109,16 +111,18 @@
 //! |-------------------------------------------------------------|--------------------------------|------|
 //! | No budget exists for the id                                 | [`Error::BudgetNotFound`] (alias of `NotFound`) | 1 |
 //! | Spend would exceed the effective ceiling / per-asset limit  | [`Error::ExceededSpendLimit`] (alias of `BudgetExceeded`) | 40 |
+//! | Spend breaches a *recurring* window's limit (daily/weekly/monthly/custom, or a windowed per-asset allowance) | [`BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED`] | 97 |
+//! | Spend exhausts a *one-shot* (non-recurring) envelope        | [`BudgetError::BUDGET_TOTAL_EXCEEDED`] | 98 |
 //! | Budget window has closed (`now >= expires_at`)              | [`Error::BudgetExpired`]       | 44 |
-//! | Budget has not started yet (`now < starts_at`)              | [`BudgetError::BudgetNotActive`] | 45 |
+//! | Budget has not started yet (`now < starts_at`)              | [`BudgetError::BudgetNotActive`] / [`Error::BUDGET_NOT_ACTIVE`] | 45 |
 //! | Expiry not after now/start, zero-length `Custom` interval, deficit on a non-recurring period | [`Error::InvalidTimeWindow`] | 46 |
 //! | Spend / release / transfer amount `<= 0`                    | [`Error::InvalidAmount`]       | 12 |
 //! | Negative limit or rollover cap                              | [`Error::InvalidAmount`]       | 12 |
 //! | Limit below spent                                            | [`Error::InvalidInput`]        | 4  |
 //! | Invalid rollover configuration                               | [`Error::InvalidRolloverConfig`] | 47 |
 //! | Checked arithmetic in a spend/fund/allocate path overflowed  | [`Error::BUDGET_OVERFLOW`]     | 48 |
-//! | Spend/consume would breach the effective ceiling            | [`Error::BUDGET_LIMIT_EXCEEDED`] | 49 |
-//! | Rollover would settle more than `MAX_ROLLOVER_PERIODS`      | [`Error::BUDGET_ROLLOVER_EXCEEDED`] | 95 |
+//! | Generic effective-ceiling breach (legacy code, kept published for consumers that decode it) | [`Error::BUDGET_LIMIT_EXCEEDED`] | 49 |
+//! | Rollover would settle more than `MAX_ROLLOVER_PERIODS`      | [`Error::BUDGET_ROLLOVER_EXCEEDED`] | 96 |
 //! | Other checked arithmetic would overflow `i128`              | [`Error::Overflow`]            | 11 |
 //! | Caller is not the budget owner                              | [`Error::Unauthorized`]        | 3  |
 //! | Budget is frozen / archived                                 | [`Error::BudgetFrozen`] / [`Error::BudgetArchived`] | 41 / 42 |
@@ -825,7 +829,9 @@ impl BudgetContract {
         // Only the unspent portion of `from` may be reallocated.
         let available = safe_sub(from.limit, from.spent).map_err(|_| Error::BUDGET_OVERFLOW)?;
         if amount > available {
-            return Err(Error::BUDGET_LIMIT_EXCEEDED);
+            // The unspent total allocation is exhausted: a `from` budget has no
+            // window to replenish what a reallocation would take beyond this.
+            return Err(Error::BUDGET_TOTAL_EXCEEDED);
         }
         from.limit = safe_sub(from.limit, amount).map_err(|_| Error::BUDGET_OVERFLOW)?;
         to.limit = safe_add(to.limit, amount).map_err(|_| Error::BUDGET_OVERFLOW)?;
@@ -1010,12 +1016,19 @@ impl BudgetContract {
         // off the schedule) can fire afterwards.
         Self::asset_window_transition(&env, &mut asset_budget, &budget_id, &token, true);
 
-        // Check if within limit (accounting for any rollover credit)
+        // Check if within limit (accounting for any rollover credit). A windowed
+        // per-asset allowance replenishes on its own cadence, so a breach is a
+        // *window* refusal; a one-shot (windowless) per-asset limit is an
+        // absolute depletion of that allowance instead.
         let capacity = Self::asset_capacity(&asset_budget)?;
         let new_spent =
             safe_add(asset_budget.spent, amount).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         if new_spent > capacity {
-            return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
+            return Err(if asset_budget.window_seconds > 0 {
+                BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+            } else {
+                BudgetError::BUDGET_TOTAL_EXCEEDED
+            });
         }
         asset_budget.spent = new_spent;
         env.storage().persistent().set(&key, &asset_budget);
@@ -1043,14 +1056,15 @@ impl BudgetContract {
     /// tokens are rejected with [`Error::InvalidInput`] so a spend cannot be
     /// split into legs that individually fit but jointly breach the cap, and
     /// each leg's new spent total must stay within the token's current-window
-    /// limit ([`Error::BudgetLimitReached`] otherwise). Only when every leg passes
+    /// limit (the granular window/total codes otherwise, see the module's
+    /// error-code table). Only when every leg passes
     /// are all new spent totals persisted — a single breach rejects the whole
     /// batch and leaves every ledger untouched. Time-based window resets,
     /// lifecycle state and the scheduled-start gate are checked exactly as
     /// [`Self::check_and_record_spend`] does, and — like that entrypoint — the
     /// refusal is reported through [`BudgetError`] so a not-yet-started budget
-    /// keeps its distinct `BudgetNotActive` code instead of folding onto the
-    /// shared table.
+    /// keeps its distinct `BUDGET_NOT_ACTIVE` code (45) on the wire in both
+    /// error tables.
     pub fn check_and_record_batch_spend(
         env: Env,
         caller: Address,
@@ -1093,10 +1107,16 @@ impl BudgetContract {
             // Same ceiling as the single-leg path: the base limit plus any
             // rollover credit banked from earlier windows. Checking against
             // the bare limit refused spends `check_and_record_spend` accepts.
+            // The refusal keeps that path's granular code: a windowed leg is
+            // a window breach, a windowless leg an absolute depletion.
             let new_spent = safe_add(asset_budget.spent, spend.amount)
                 .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
             if new_spent > Self::asset_capacity(&asset_budget)? {
-                return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
+                return Err(if asset_budget.window_seconds > 0 {
+                    BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+                } else {
+                    BudgetError::BUDGET_TOTAL_EXCEEDED
+                });
             }
             asset_budget.spent = new_spent;
             settled.push_back(asset_budget);
@@ -1831,7 +1851,7 @@ impl BudgetContract {
 impl BudgetInterface for BudgetContract {
     /// Debit `amount` from the budget. Applies any pending period transition
     /// first, then enforces `spent + amount <= limit + rollover_credit`, else
-    /// [`Error::BudgetLimitReached`].
+    /// the granular window/total refusal (see the module's error-code table).
     fn consume(
         env: Env,
         caller: Address,
@@ -1872,7 +1892,16 @@ impl BudgetInterface for BudgetContract {
             let remaining =
                 safe_sub(ceiling, budget.spent).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
             events::budget_exceeded(&env, &budget_id, amount, remaining);
-            return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
+            // Granular refusal: a recurring window's limit replenishes at the
+            // next boundary, so the caller can wait out the breach; a
+            // non-recurring budget is drained for good once its ceiling is
+            // hit. The generic ceiling-breach code (49) stays published for
+            // consumers that still decode it.
+            return Err(if Self::window_of(budget.period, budget.period_seconds).is_some() {
+                BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+            } else {
+                BudgetError::BUDGET_TOTAL_EXCEEDED
+            });
         }
         budget.spent = new_spent;
         Self::store(&env, &budget_id, &budget);
