@@ -1012,7 +1012,7 @@ impl BudgetContract {
 
         // Check if within limit (accounting for any rollover credit)
         let capacity = Self::asset_capacity(&asset_budget)?;
-        let new_spent = checked_add_spend(asset_budget.spent, amount)
+        let new_spent = astroid_shared::math::checked_add_spend(asset_budget.spent, amount)
             .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         if new_spent > capacity {
             return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
@@ -1093,7 +1093,7 @@ impl BudgetContract {
             // Same ceiling as the single-leg path: the base limit plus any
             // rollover credit banked from earlier windows. Checking against
             // the bare limit refused spends `check_and_record_spend` accepts.
-            let new_spent = checked_add_spend(asset_budget.spent, spend.amount)
+            let new_spent = astroid_shared::math::checked_add_spend(asset_budget.spent, spend.amount)
                 .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
             if new_spent > Self::asset_capacity(&asset_budget)? {
                 return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);

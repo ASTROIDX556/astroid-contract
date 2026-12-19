@@ -494,6 +494,10 @@ impl RegistryContract {
         Ok(())
     }
 
+    pub fn extend_storage_ttl(env: &Env, key: &DataKey) {
+        env.storage().persistent().extend_ttl(key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+
     fn extend_instance_ttl(env: &Env) {
         env.storage().instance().extend_ttl(PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
     }
@@ -847,6 +851,10 @@ impl RegistryContract {
     /// Intended for legacy migrations and admin tooling that must still reach a
     /// deprecated implementation.
     pub fn get_module_address(env: Env, org: String, kind: ModuleKind) -> Result<Address, Error> {
+        let key = DataKey::Module(org.clone(), kind);
+        Self::extend_storage_ttl(&env, &key);
+        let k2 = DataKey::ModuleDeprecated(org.clone(), kind);
+        Self::extend_storage_ttl(&env, &k2);
         let key = DataKey::Module(org, kind);
         Self::bump(&env, &key);
         env.storage()
@@ -957,6 +965,10 @@ impl RegistryContract {
     /// record is stored for them, so callers see the effective permission
     /// rather than a storage detail.
     pub fn get_role(env: Env, org: String, account: Address) -> Option<RegistryRole> {
+        let rkey = DataKey::OrgRole(org.clone(), account.clone());
+        Self::extend_storage_ttl(&env, &rkey);
+        let okey = DataKey::Org(org.clone());
+        Self::extend_storage_ttl(&env, &okey);
         let key = DataKey::OrgRole(org.clone(), account.clone());
         Self::bump(&env, &key);
         Self::effective_role(&env, &org, &account)
