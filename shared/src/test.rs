@@ -1332,7 +1332,7 @@ const RETIRED_CODES: [u32; 0] = [];
 /// audit record: it is deliberately *not* derived from the enum, because a
 /// table derived from the thing it is meant to police cannot detect a
 /// renumbering.
-const EXPECTED_CODES: [(Error, u32); 79] = [
+const EXPECTED_CODES: [(Error, u32); 82] = [
     // --- Generic / lifecycle (1-6) ---
     (Error::NotFound, 1),
     (Error::AlreadyExists, 2),
@@ -1371,6 +1371,7 @@ const EXPECTED_CODES: [(Error, u32); 79] = [
     (Error::BudgetArchived, 42),
     (Error::AssetNotAuthorized, 43),
     (Error::BudgetExpired, 44),
+    (Error::BudgetNotActive, 45),
     (Error::InvalidTimeWindow, 46),
     (Error::InvalidRolloverConfig, 47),
     // --- Budget continued (48-49) ---
@@ -1423,8 +1424,10 @@ const EXPECTED_CODES: [(Error, u32); 79] = [
     (Error::EmergencySweepUnauthorized, 89),
     // --- Escrow continuation (95-99) ---
     (Error::UnauthorizedCancellation, 95),
-    // --- Budget rollover (96) ---
+    // --- Budget rollover and window/total limits (96-98) ---
     (Error::BudgetRolloverExceeded, 96),
+    (Error::BudgetDailyLimitExceeded, 97),
+    (Error::BudgetTotalExceeded, 98),
 ];
 
 #[test]
@@ -1521,6 +1524,99 @@ fn budget_rollover_exceeded_has_a_stable_named_code() {
         Error::BudgetRolloverExceeded
     );
     assert_ne!(Error::BudgetRolloverExceeded, Error::InvalidRolloverConfig);
+}
+
+#[test]
+fn budget_daily_total_and_not_active_codes_are_wire_stable() {
+    // The three granular budget refusals get their own published names and
+    // numbers in both tables, so an agent can tell "wait for the window" apart
+    // from "the envelope is gone" and from "the envelope has not opened yet".
+    assert_eq!(Error::BUDGET_NOT_ACTIVE, Error::BudgetNotActive);
+    assert_eq!(Error::BUDGET_NOT_ACTIVE.code(), 45);
+    assert_eq!(Error::BUDGET_NOT_ACTIVE.wire_name(), "BUDGET_NOT_ACTIVE");
+    assert_eq!(
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED,
+        Error::BudgetDailyLimitExceeded
+    );
+    assert_eq!(Error::BUDGET_DAILY_LIMIT_EXCEEDED.code(), 97);
+    assert_eq!(
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED.wire_name(),
+        "BUDGET_DAILY_LIMIT_EXCEEDED"
+    );
+    assert_eq!(Error::BUDGET_TOTAL_EXCEEDED, Error::BudgetTotalExceeded);
+    assert_eq!(Error::BUDGET_TOTAL_EXCEEDED.code(), 98);
+    assert_eq!(
+        Error::BUDGET_TOTAL_EXCEEDED.wire_name(),
+        "BUDGET_TOTAL_EXCEEDED"
+    );
+
+    assert_eq!(BudgetError::BUDGET_NOT_ACTIVE, BudgetError::BudgetNotActive);
+    assert_eq!(BudgetError::BUDGET_NOT_ACTIVE.code(), 45);
+    assert_eq!(
+        BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED,
+        BudgetError::BudgetDailyLimitExceeded
+    );
+    assert_eq!(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED.code(), 97);
+    assert_eq!(
+        BudgetError::BUDGET_TOTAL_EXCEEDED,
+        BudgetError::BudgetTotalExceeded
+    );
+    assert_eq!(BudgetError::BUDGET_TOTAL_EXCEEDED.code(), 98);
+
+    // Both tables decode the same number, and the conversions round-trip.
+    assert_eq!(
+        BudgetError::BUDGET_NOT_ACTIVE.code(),
+        Error::BUDGET_NOT_ACTIVE.code()
+    );
+    assert_eq!(
+        BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED.code(),
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED.code()
+    );
+    assert_eq!(
+        BudgetError::BUDGET_TOTAL_EXCEEDED.code(),
+        Error::BUDGET_TOTAL_EXCEEDED.code()
+    );
+    assert_eq!(
+        BudgetError::from(Error::BUDGET_NOT_ACTIVE),
+        BudgetError::BUDGET_NOT_ACTIVE
+    );
+    assert_eq!(
+        Error::from(BudgetError::BUDGET_NOT_ACTIVE),
+        Error::BUDGET_NOT_ACTIVE
+    );
+    assert_eq!(
+        BudgetError::from(Error::BUDGET_DAILY_LIMIT_EXCEEDED),
+        BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+    );
+    assert_eq!(
+        Error::from(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED),
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED
+    );
+    assert_eq!(
+        BudgetError::from(Error::BUDGET_TOTAL_EXCEEDED),
+        BudgetError::BUDGET_TOTAL_EXCEEDED
+    );
+    assert_eq!(
+        Error::from(BudgetError::BUDGET_TOTAL_EXCEEDED),
+        Error::BUDGET_TOTAL_EXCEEDED
+    );
+
+    // The three codes and the generic ceiling-breach code stay mutually
+    // distinct, and none of them collapses onto an inactive/expired window.
+    let codes = [
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED.code(),
+        Error::BUDGET_TOTAL_EXCEEDED.code(),
+        Error::BUDGET_LIMIT_EXCEEDED.code(),
+        Error::BUDGET_NOT_ACTIVE.code(),
+        Error::BudgetExpired.code(),
+    ];
+    for (i, code) in codes.iter().enumerate() {
+        assert!(
+            !codes[i + 1..].contains(code),
+            "code {} is claimed twice",
+            code
+        );
+    }
 }
 
 #[test]
@@ -1631,7 +1727,7 @@ fn error_domains_do_not_overlap() {
         .count();
 
     assert_eq!(registry, 9, "registry band 30-39");
-    assert_eq!(budget, 9, "budget band 40-49");
+    assert_eq!(budget, 10, "budget band 40-49");
     assert_eq!(wallet, 7, "wallet band 50-56");
     assert_eq!(multisig, 15, "multisig bands 61-70 and 90-94");
     assert_eq!(proposal, 8, "proposal band 71-79");
@@ -1763,16 +1859,22 @@ fn budget_error_codes_are_frozen_and_unique() {
         assert_eq!(BudgetError::try_from(host), Ok(variant));
     }
 
-    // The ten mirrored codes are wire-compatible with the canonical table, so a
-    // consumer's existing `Error` handler still fires. `BudgetNotActive` (45) is
-    // the one budget-only code, and it folds onto `Error::BudgetExpired` on the
-    // way back — asserted here so that lossy conversion is deliberate rather
-    // than accidental.
+    // The mirrored codes are wire-compatible with the canonical table, so a
+    // consumer's existing `Error` handler still fires. Every budget-only code
+    // (45, 97, 98) now has a canonical counterpart too, so no conversion is
+    // lossy — asserted per variant below so a fold-back onto a generic code
+    // can never reappear unnoticed.
     for variant in BudgetError::ALL {
         let canonical = Error::from(variant);
         match variant {
             BudgetError::BudgetNotActive => {
-                assert_eq!(canonical, Error::BudgetExpired);
+                assert_eq!(canonical, Error::BudgetNotActive);
+            }
+            BudgetError::BudgetDailyLimitExceeded => {
+                assert_eq!(canonical, Error::BudgetDailyLimitExceeded);
+            }
+            BudgetError::BudgetTotalExceeded => {
+                assert_eq!(canonical, Error::BudgetTotalExceeded);
             }
             BudgetError::BudgetLimitExceeded => {
                 assert_eq!(canonical, Error::BudgetLimitExceeded);
@@ -2145,11 +2247,6 @@ fn mirrored_tables_share_the_canonical_wire_names() {
     // two tables would decode one number to two different identifiers.
     for variant in BudgetError::ALL {
         let canonical = Error::from(variant);
-        if variant == BudgetError::BudgetNotActive {
-            // The one budget-only code: it has no canonical counterpart.
-            assert_eq!(variant.wire_name(), "BUDGET_NOT_ACTIVE");
-            continue;
-        }
         assert_eq!(
             variant.wire_name(),
             canonical.wire_name(),

@@ -4485,3 +4485,28 @@ fn withdraw_after_cancellation_is_rejected() {
     );
     assert_eq!(balance(&h, &h.asset_a, &h.sender), 5_000);
 }
+
+#[test]
+fn milestone_release_emits_standard_settlement_event() {
+    use astroid_shared::events::{ESCROW_FUNDS_REFUNDED, ESCROW_FUNDS_RELEASED};
+    let h = setup(10_000, 0);
+    let specs = vec![
+        &h.env,
+        milestone_spec(&h.env, "phase1", 4_000),
+        milestone_spec(&h.env, "phase2", 6_000),
+    ];
+    let id = deposit_milestones(&h, 10_000, START + 86_400, &specs);
+
+    at(&h, START + 50);
+    h.client.release_milestone(&h.arbiter, &id, &0);
+
+    assert_single_settlement(
+        &h,
+        ESCROW_FUNDS_RELEASED,
+        id,
+        &h.recipient,
+        4_000,
+        START + 50,
+    );
+    assert!(settlement_events(&h, ESCROW_FUNDS_REFUNDED, id).is_empty());
+}

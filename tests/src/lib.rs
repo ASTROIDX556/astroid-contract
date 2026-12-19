@@ -64,3 +64,5 @@ pub mod upgrade_validation;
 pub mod wallet_policy_violation_events;
 #[cfg(test)]
 pub mod wallet_registry_upgrade;
+#[cfg(test)]
+pub mod wallet_velocity_guardrail;
