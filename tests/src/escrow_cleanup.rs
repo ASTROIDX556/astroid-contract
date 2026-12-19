@@ -229,7 +229,7 @@ fn expire_then_cleanup_publishes_one_expiration_event() {
     let id = create(&h, deadline, GRACE, 0);
 
     h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE + 1);
-    h.escrow.expire(&id);
+    let _ = h.escrow.expire(&id);
     h.escrow.refund_expired(&id);
 
     let exps = expirations(&h);

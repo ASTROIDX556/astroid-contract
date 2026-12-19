@@ -1237,7 +1237,10 @@ impl EscrowContract {
     /// cleaning up associated persistent storage.
     pub fn refund_expired(env: Env, id: u64) -> Result<(), Error> {
         let mut escrow = load_escrow(&env, id)?;
-        if !matches!(escrow.state, EscrowState::Funded | EscrowState::Created | EscrowState::Expired) {
+        if !matches!(
+            escrow.state,
+            EscrowState::Funded | EscrowState::Created | EscrowState::Expired
+        ) {
             return Err(Error::InvalidState);
         }
 
@@ -2065,7 +2068,6 @@ impl EscrowContract {
             store_escrow(&env, id, &escrow);
         }
 
-        events::escrow_funds_released(&env, id, &escrow.recipient, payout);
         events::emit(
             &env,
             events::topic::ESCROW,
