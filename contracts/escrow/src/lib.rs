@@ -165,7 +165,9 @@ use astroid_shared::constants::{
     INSTANCE_BUMP_AMOUNT, INSTANCE_LIFETIME_THRESHOLD, MAX_ESCROW_ASSETS, MAX_SIGNERS,
     PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD,
 };
-use astroid_shared::errors::{Error, MilestoneError};
+use astroid_shared::errors::{
+    Error, EscrowAlreadyClaimed, EscrowNotReady, InvalidReleaseCondition, MilestoneError,
+};
 use astroid_shared::events::{self, ContractEvent};
 use astroid_shared::math::{checked_add, checked_div, checked_mul, checked_sub};
 use astroid_shared::types::AssetAmount;
@@ -508,6 +510,9 @@ impl EscrowContract {
     ) -> Result<u64, Error> {
         // Validate the condition before pulling any tokens, so a bad
         // participant set can never move funds.
+        if config.participants.is_empty() && config.approval_threshold > 0 {
+            return Err(Error::InvalidReleaseCondition);
+        }
         Self::validate_release_condition(&config.participants, config.approval_threshold)?;
         let id = Self::create_with_refund_window(
             env.clone(),
@@ -555,6 +560,9 @@ impl EscrowContract {
             return Err(Error::InvalidState);
         }
         let mut condition = load_release_condition(&env, id).ok_or(Error::NotFound)?;
+        if condition.participants.is_empty() {
+            return Err(Error::InvalidReleaseCondition);
+        }
         if !condition.participants.contains(&caller) {
             return Err(Error::NotASigner);
         }
@@ -1056,6 +1064,9 @@ impl EscrowContract {
     pub fn release(env: Env, arbiter: Address, id: u64, release_amount: i128) -> Result<(), Error> {
         arbiter.require_auth();
         let mut escrow = load_escrow(&env, id)?;
+        if matches!(escrow.state, EscrowState::Released) {
+            return Err(Error::EscrowAlreadyClaimed);
+        }
         if escrow.arbiter != arbiter {
             return Err(Error::Unauthorized);
         }
@@ -1564,7 +1575,7 @@ impl EscrowContract {
     ///
     /// Checks, in order:
     ///
-    /// 1. `caller` signed and is one of the authorized roles —
+    /// 1. `caller` signed and is one of the authorized roles ���
     ///    [`Error::UnauthorizedCancellation`] otherwise (a distinct code from the
     ///    generic [`Error::Unauthorized`] so an emergency stop refused for lack
     ///    of authority is attributable);
