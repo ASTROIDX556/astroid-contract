@@ -4386,3 +4386,50 @@ fn validate_upgrade_enforces_wallet_upgrade_hook() {
         Err(Ok(Error::InvalidUpgradeAddress))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #586: persistent storage TTL extension on registry reads/writes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persistent_storage_ttl_is_extended_during_core_registry_reads() {
+    use astroid_shared::constants::{PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD};
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let h = setup_path();
+    let contract_id = h.client.address.clone();
+    let module_key = DataKey::Module(h.org.clone(), ModuleKind::Wallet);
+    let org_key = DataKey::Org(h.org.clone());
+
+    // Advance ledger past the lifetime threshold so entries drop below threshold
+    // and would expire if not extended.
+    let advance = PERSISTENT_BUMP_AMOUNT - PERSISTENT_LIFETIME_THRESHOLD + 100;
+    h.env.ledger().with_mut(|l| l.sequence_number += advance);
+
+    let ttl_before = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&module_key)
+    });
+    assert!(ttl_before <= PERSISTENT_LIFETIME_THRESHOLD);
+
+    // Core read refreshes the module persistent TTL.
+    let resolved = h.client.get_module_address(&h.org, &ModuleKind::Wallet);
+    assert_eq!(resolved, h.v1);
+
+    let ttl_after = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&module_key)
+    });
+    assert!(
+        ttl_after >= PERSISTENT_BUMP_AMOUNT,
+        "expected module TTL >= {PERSISTENT_BUMP_AMOUNT}, got {ttl_after}"
+    );
+
+    // Role lookup refreshes the org persistent TTL.
+    let _ = h.client.get_role(&h.org, &h.owner);
+    let org_ttl_after = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&org_key)
+    });
+    assert!(
+        org_ttl_after >= PERSISTENT_BUMP_AMOUNT,
+        "expected org TTL >= {PERSISTENT_BUMP_AMOUNT}, got {org_ttl_after}"
+    );
+}
