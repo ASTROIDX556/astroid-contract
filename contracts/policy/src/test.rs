@@ -5417,3 +5417,226 @@ fn policy_limits_reject_negative_amounts_but_keep_the_zero_sentinel() {
         Err(Ok(Error::InvalidAmount))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #585: authorization checks for policy update and revocation functions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unauthorized_caller_cannot_update_or_revoke_policy_rules() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    p.set_allowance(&owner, &pid, &asset, &1_000, &0);
+    p.set_agent_spend_limit(&owner, &pid, &agent, &100, &500);
+    let rule = vec![&env, leaf_amount(RuleOp::MaxAmount, 500, &env)];
+    p.set_composite_rule(&owner, &pid, &rule);
+    p.add_policy_rule(&owner, &pid, &rule);
+
+    assert_eq!(
+        p.try_rotate_policy(&stranger, &pid, &BytesN::from_array(&env, &[9; 32]), &200),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_set_enabled(&stranger, &pid, &false),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_set_rule_combination_strategy(&stranger, &pid, &PolicyCombinationStrategy::Any),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_set_transfer_window(&stranger, &pid, &3600, &7200, &0b1111111),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_allowance(&stranger, &pid, &asset),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_agent_spend_limit(&stranger, &pid, &agent),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_clear_composite_rule(&stranger, &pid),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_policy_rule(&stranger, &pid, &0),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_clear_policy_rules(&stranger, &pid),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+}
+
+#[test]
+fn other_policy_owner_cannot_revoke_foreign_blacklist_entries() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner_a = Address::generate(&env);
+    let owner_b = Address::generate(&env);
+    let p = setup(&env, &owner_a);
+    let pid_a = String::from_str(&env, "max_txn");
+    let pid_b = String::from_str(&env, "other_policy");
+    p.register_policy(
+        &owner_b,
+        &pid_b,
+        &BytesN::from_array(&env, &[4; 32]),
+        &1_000,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let bad_addr = Address::generate(&env);
+    let bad_merchant = Address::generate(&env);
+    let bad_cat = String::from_str(&env, "gambling");
+
+    p.add_blacklist(&owner_a, &pid_a, &bad_addr);
+    p.add_merchant_blacklist(&owner_a, &pid_a, &bad_merchant);
+    p.add_category_blacklist(&owner_a, &pid_a, &bad_cat);
+
+    // Owner of policy B must not be able to revoke entries owned by policy A.
+    assert_eq!(
+        p.try_remove_blacklist(&owner_b, &pid_b, &bad_addr),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_from_blocklist(&owner_b, &pid_b, &bad_addr),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_merchant_blacklist(&owner_b, &pid_b, &bad_merchant),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_category_blacklist(&owner_b, &pid_b, &bad_cat),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+
+    // Original policy owner can still revoke them cleanly.
+    p.remove_blacklist(&owner_a, &pid_a, &bad_addr);
+    p.remove_merchant_blacklist(&owner_a, &pid_a, &bad_merchant);
+    p.remove_category_blacklist(&owner_a, &pid_a, &bad_cat);
+}
+
+#[test]
+#[should_panic]
+fn policy_update_panics_without_caller_auth() {
+    let env = Env::default();
+    let owner = Address::generate(&env);
+    let id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &id);
+    client.initialize();
+    // Without mocked auth, register_policy must trap at owner.require_auth().
+    client.register_policy(
+        &owner,
+        &String::from_str(&env, "no_auth"),
+        &BytesN::from_array(&env, &[1; 32]),
+        &100,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #587: deterministic PolicyExpired error code and event structure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn policy_duration_expiry_boundary_and_event() {
+    use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::{Symbol, TryFromVal};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "time_bounded");
+
+    p.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[5; 32]),
+        &1_000,
+        &None,
+        &None,
+        &1_000,
+        &None,
+    );
+
+    // One second before expiry: permitted.
+    env.ledger().with_mut(|l| l.timestamp = 999);
+    p.check_transfer(&pid, &asset, &recipient, &100);
+    p.check_transaction_pipeline(&pid, &asset, &recipient, &100);
+
+    // Exact expiry boundary (now == expires_at): rejected with Error::PolicyExpired.
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    assert_eq!(
+        p.try_check_transfer(&pid, &asset, &recipient, &100),
+        Err(Ok(Error::PolicyExpired))
+    );
+    assert_eq!(
+        p.try_check_transaction_pipeline(&pid, &asset, &recipient, &100),
+        Err(Ok(Error::PolicyExpired))
+    );
+
+    // Past expiry (now > expires_at): evaluate_policy returns Denied(Expired)
+    // and emits the structured PolicyExpired event with (policy_id, expired_at, checked_at).
+    env.ledger().with_mut(|l| l.timestamp = 1_500);
+    let decision = p.evaluate_policy(
+        &pid,
+        &TransactionPayload {
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount: 100,
+        },
+    );
+    assert_eq!(decision.reason(), Some(PolicyDenialReason::Expired));
+
+    let expected_topic = Symbol::new(&env, "PolicyExpired");
+    let matched = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(_, topics, _)| {
+            topics.len() == 1
+                && Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                    == Some(expected_topic.clone())
+        })
+        .last();
+    let (_, _, data) = matched.expect("PolicyExpired event should be emitted");
+    let (ev_pid, ev_expired_at, ev_checked_at): (String, u64, u64) =
+        TryFromVal::try_from_val(&env, &data).expect("decode PolicyExpired payload");
+    assert_eq!(ev_pid, pid);
+    assert_eq!(ev_expired_at, 1_000);
+    assert_eq!(ev_checked_at, 1_500);
+}
+
+#[test]
+fn zero_expiry_policy_never_expires() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    env.ledger().with_mut(|l| l.timestamp = 9_999_999_999);
+    p.check_transfer(&pid, &asset, &recipient, &100);
+    p.check_transaction_pipeline(&pid, &asset, &recipient, &100);
+}

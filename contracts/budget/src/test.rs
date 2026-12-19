@@ -129,7 +129,7 @@ fn over_budget_consume_fails_budget_exceeded() {
     );
     h.client.consume(&h.owner, &id(&h.env, "eng"), &800);
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &300);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
     // Spend up to the exact limit is allowed.
     let rem = h.client.consume(&h.owner, &id(&h.env, "eng"), &200);
     assert_eq!(rem, 0);
@@ -234,7 +234,7 @@ fn daily_budget_auto_resets_after_window() {
     h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000);
     // Exhausted within the window.
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
     // Advance one full day; the window rolls over and spending resets.
     h.env.ledger().set_timestamp(1_000 + 86_400);
     assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_000);
@@ -417,7 +417,7 @@ fn transfer_allocation_over_available_fails() {
     let res =
         h.client
             .try_transfer_allocation(&h.owner, &id(&h.env, "eng"), &id(&h.env, "ops"), &200);
-    assert_eq!(res, Err(Ok(Error::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(Error::BUDGET_TOTAL_EXCEEDED)));
 }
 
 #[test]
@@ -732,7 +732,7 @@ fn consume_across_a_boundary_spends_the_replenished_allowance() {
     allocate(&h, "eng", 1_000, Period::Daily, false);
     h.client.consume(&h.owner, &id(&h.env, "eng"), &900);
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &200);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // The disbursement itself evaluates the transition hook, so the very first
     // spend of the new period already sees the replenished allowance.
@@ -843,7 +843,7 @@ fn rollover_credit_does_not_compound_across_consecutive_periods() {
     // The whole carried balance is spendable in one call — and not a unit more.
     assert_eq!(h.client.consume(&h.owner, &id(&h.env, "eng"), &3_400), 0);
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 }
 
 /// Catch-up across several missed periods on top of an existing credit: every
@@ -996,7 +996,7 @@ fn expiry_at_the_rollover_boundary_wins_deterministically() {
     h.env.ledger().set_timestamp(1_000 + DAY - 1);
     assert_eq!(h.client.remaining(&id(&h.env, "eng")), 0);
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     h.env.ledger().set_timestamp(1_000 + DAY);
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
@@ -1025,7 +1025,7 @@ fn per_asset_limit_replenishes_on_its_own_window() {
     let res = h
         .client
         .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &30);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // The hour turns over and the per-asset allowance is whole again.
     h.env.ledger().set_timestamp(1_000 + 3_600);
@@ -1056,7 +1056,7 @@ fn per_asset_window_rolls_on_the_exact_boundary_timestamp() {
     let res = h
         .client
         .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     h.env.ledger().set_timestamp(1_000 + 3_600);
     assert_eq!(h.client.asset_remaining(&id(&h.env, "eng"), &token), 100);
@@ -1086,7 +1086,7 @@ fn per_asset_limit_without_a_window_never_resets() {
     let res = h
         .client
         .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
 }
 
 #[test]
@@ -1135,7 +1135,7 @@ fn test_rollover_prevention() {
 
     // if they spend 50 more in same window, it should fail
     let res = client.try_check_and_record_spend(&owner, &b_id, &token, &50);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // fast forward 1 hour (3600 seconds)
     env.ledger().set_timestamp(100 + 3600 + 1);
@@ -1196,7 +1196,7 @@ fn deficit_carryforward_reduces_next_period() {
     assert_eq!(rem, 0);
     // One more unit should fail since effective capacity is exhausted
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 }
 
 #[test]
@@ -1212,7 +1212,7 @@ fn deficit_not_allowed_rejects_overspend() {
     );
     // Spending beyond limit should fail without allow_deficit
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1_200);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 }
 
 #[test]
@@ -1527,7 +1527,7 @@ fn window_rolls_over_at_exactly_the_boundary_timestamp() {
     // One second before the boundary the allowance is still exhausted...
     h.env.ledger().set_timestamp(1_000 + DAY - 1);
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // ...and at the boundary itself the window is already expired: the very
     // first timestamp at-or-after `start + window` belongs to the next window.
@@ -1750,6 +1750,29 @@ fn multi_window_gap_does_not_compound_rollover() {
 }
 
 #[test]
+fn multi_window_gap_applies_rollover_percentage_to_idle_periods() {
+    let h = setup();
+    let budget_id = id(&h.env, "partial-rollover");
+    h.client.allocate_with_rollover(
+        &h.owner,
+        &budget_id,
+        &1_000,
+        &Period::Weekly,
+        &true,
+        &5_000,
+        &0,
+        &0,
+    );
+    h.client.consume(&h.owner, &budget_id, &600);
+
+    h.env.ledger().set_timestamp(1_000 + 3 * WEEK);
+    // Carry 50% of the closing remainder (400) and 50% of each
+    // fully idle period's base limit (2 * 500).
+    assert_eq!(h.client.remaining(&budget_id), 2_200);
+    assert_eq!(h.client.get(&budget_id).rollover_credit, 1_200);
+}
+
+#[test]
 fn percentage_cap_bounds_a_multi_window_gap() {
     let h = setup();
     allocate(&h, "eng", 1_000, Period::Weekly, true);
@@ -1836,14 +1859,16 @@ fn capacity_beyond_i128_max_surfaces_overflow_not_wrapping() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn zero_limit_budget_rejects_every_spend() {
+fn zero_per_asset_limit_rejects_every_spend() {
     let h = setup();
-    allocate(&h, "closed", 0, Period::None, false);
-    assert_eq!(h.client.remaining(&id(&h.env, "closed")), 0);
-    let res = h.client.try_consume(&h.owner, &id(&h.env, "closed"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
-    // Nothing was spent, so nothing can be released either.
-    let res = h.client.try_release(&h.owner, &id(&h.env, "closed"), &1);
+    let res = h.client.try_allocate(
+        &h.owner,
+        &id(&h.env, "closed"),
+        &0,
+        &Period::None,
+        &false,
+        &0,
+    );
     assert_eq!(res, Err(Ok(Error::InvalidAmount)));
 }
 
@@ -1853,7 +1878,7 @@ fn exact_limit_match_is_allowed_and_one_more_is_not() {
     allocate(&h, "eng", 1_000, Period::None, false);
     assert_eq!(h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000), 0);
     let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
     assert_eq!(h.client.get(&id(&h.env, "eng")).spent, 1_000);
 }
 
@@ -2417,7 +2442,7 @@ fn batch_spend_rejects_the_whole_batch_when_one_leg_exceeds() {
     let res = h
         .client
         .try_check_and_record_batch_spend(&h.owner, &id(&h.env, "eng"), &batch);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
     assert_eq!(h.client.asset_remaining(&id(&h.env, "eng"), &usdc), 500);
     assert_eq!(h.client.asset_remaining(&id(&h.env, "eng"), &xlm), 500);
 
@@ -2543,7 +2568,7 @@ fn batch_spend_enforces_aggregate_window_consumption() {
     let res = h
         .client
         .try_check_and_record_batch_spend(&h.owner, &id(&h.env, "eng"), &over);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // A fresh window replenishes every registered token at once.
     h.env.ledger().set_timestamp(1_000 + 3_600);
@@ -2791,7 +2816,7 @@ fn negative_and_zero_caps_and_limits_are_rejected_consistently() {
     let res = h
         .client
         .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // A zero limit with no window is the one-shot form; still closed, still
     // creatable.
@@ -2800,7 +2825,28 @@ fn negative_and_zero_caps_and_limits_are_rejected_consistently() {
     let res = h
         .client
         .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
+}
+
+#[test]
+fn allocate_with_rollover_accepts_zero_uncapped_settings() {
+    let h = setup();
+    let budget_id = id(&h.env, "zero-rollover");
+
+    h.client.allocate_with_rollover(
+        &h.owner,
+        &budget_id,
+        &1_000,
+        &Period::Daily,
+        &true,
+        &0,
+        &0,
+        &0,
+    );
+
+    let budget = h.client.get(&budget_id);
+    assert_eq!(budget.rollover_bps, 0);
+    assert_eq!(budget.rollover_cap, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2821,9 +2867,10 @@ fn ai_agent_sliding_window_rate_limiting_and_consumption_tracking() {
     assert_eq!(h.client.consume(&h.owner, &agent_budget_id, &2_000), 1_500);
     assert_eq!(h.client.consume(&h.owner, &agent_budget_id, &1_500), 0);
 
-    // Total spent equals limit (5_000). Further spending breaches limit and returns BUDGET_EXCEEDED
+    // Total spent equals limit (5_000). Further spending breaches the window
+    // limit and returns BUDGET_DAILY_LIMIT_EXCEEDED.
     let res = h.client.try_consume(&h.owner, &agent_budget_id, &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // Advance ledger timestamp past the 24-hour sliding window boundary
     h.env.ledger().set_timestamp(1_000 + DAY);
@@ -2859,12 +2906,12 @@ fn ai_agent_sliding_window_custom_interval_rate_limiting() {
 
     // Spend exceeding limit is rejected with deterministic BudgetExceeded error
     let res = h.client.try_consume(&h.owner, &agent_budget_id, &100);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // 59 minutes later (still within sliding window): spend still rejected
     h.env.ledger().set_timestamp(1_000 + 3_540);
     let res = h.client.try_consume(&h.owner, &agent_budget_id, &100);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // Exactly on the 1-hour boundary (3,600s): sliding window resets spend counter
     h.env.ledger().set_timestamp(1_000 + hourly_window);
@@ -2914,7 +2961,7 @@ fn budget_rollover_with_custom_percentage_and_cap() {
     assert_eq!(h.client.consume(&h.owner, &budget_id, &1_000), 300);
     assert_eq!(h.client.consume(&h.owner, &budget_id, &300), 0);
     let res = h.client.try_consume(&h.owner, &budget_id, &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 }
 
 #[test]
@@ -3125,7 +3172,7 @@ fn multiple_period_rollovers_simulation() {
     assert_eq!(h.client.consume(&h.owner, &budget_id, &1_400), 0);
     assert_eq!(
         h.client.try_consume(&h.owner, &budget_id, &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
 
     // --- Period 4 (t = 1_000 + 3 * 86_400) ---
@@ -3209,7 +3256,7 @@ fn per_asset_budget_rollover_accounting() {
     let res = h
         .client
         .try_check_and_record_spend(&h.owner, &budget_id, &token, &1);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
 
     // Next window: unspent was 0 => credit = 0, capacity = 1_000
     h.env.ledger().set_timestamp(1_000 + 2 * window_seconds);
@@ -3269,12 +3316,12 @@ fn a_refused_spend_leaves_the_period_ledger_untouched() {
     // Over-limit attempts on every entrypoint are refused with the same code.
     assert_eq!(
         h.client.try_consume(&h.owner, &id(&h.env, "eng"), &300),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED))
     );
     assert_eq!(
         h.client
             .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &200),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED))
     );
     assert_eq!(
         h.client.try_check_and_record_batch_spend(
@@ -3282,7 +3329,7 @@ fn a_refused_spend_leaves_the_period_ledger_untouched() {
             &id(&h.env, "eng"),
             &vec![&h.env, asset_spend(&h.env, &token, 200)],
         ),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED))
     );
 
     // Nothing was persisted by any of the refusals: the ledgers still hold
@@ -3314,12 +3361,12 @@ fn limit_exhaustion_blocks_every_spend_path_until_the_window_rolls() {
     // One more unit is refused identically by every entrypoint.
     assert_eq!(
         h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
     assert_eq!(
         h.client
             .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
     assert_eq!(
         h.client.try_check_and_record_batch_spend(
@@ -3327,7 +3374,7 @@ fn limit_exhaustion_blocks_every_spend_path_until_the_window_rolls() {
             &id(&h.env, "eng"),
             &vec![&h.env, asset_spend(&h.env, &token, 1)],
         ),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
 
     // The per-asset window rolls and replenishes; spending works again, and
@@ -3339,12 +3386,12 @@ fn limit_exhaustion_blocks_every_spend_path_until_the_window_rolls() {
     assert_eq!(
         h.client
             .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
     // The aggregate envelope is on its own weekly window: still exhausted.
     assert_eq!(
         h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
 }
 
@@ -3358,7 +3405,7 @@ fn over_limit_refusals_are_deterministic_across_attempts() {
     for _ in 0..3 {
         assert_eq!(
             h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1_001),
-            Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+            Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
         );
     }
     assert_eq!(h.client.get(&id(&h.env, "eng")).spent, 0);
@@ -3369,7 +3416,7 @@ fn over_limit_refusals_are_deterministic_across_attempts() {
     assert_eq!(h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000), 0);
     assert_eq!(
         h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
 }
 
@@ -3525,15 +3572,15 @@ fn spend_that_drains_the_budget_emits_exhausted() {
     assert_eq!(spent, 1_000);
     assert_eq!(capacity, 1_000);
 
-    // Further spend is refused with the dedicated BUDGET_LIMIT_EXCEEDED code
-    // and does not move the counter.
+    // Further spend is refused with the dedicated window-limit code and does
+    // not move the counter.
     assert_eq!(
         h.client.try_consume(&h.owner, &id(&h.env, "agent"), &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
     assert_eq!(
-        BudgetError::BUDGET_LIMIT_EXCEEDED as u32,
-        Error::BUDGET_LIMIT_EXCEEDED as u32
+        BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED as u32,
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED as u32
     );
     assert_eq!(h.client.get(&id(&h.env, "agent")).spent, 1_000);
 }
@@ -3549,7 +3596,7 @@ fn rollover_after_exhaustion_emits_replenish_and_restores_allowance() {
     h.env.ledger().set_timestamp(1_000 + DAY - 1);
     assert_eq!(
         h.client.try_consume(&h.owner, &id(&h.env, "agent"), &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
 
     h.env.ledger().set_timestamp(1_000 + DAY);
@@ -3584,7 +3631,7 @@ fn per_asset_limit_emits_exhausted_and_replenish() {
     assert_eq!(
         h.client
             .try_check_and_record_spend(&h.owner, &id(&h.env, "agent"), &usdc, &1),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
 
     h.env.ledger().set_timestamp(1_000 + DAY);
@@ -3670,7 +3717,7 @@ fn batch_spend_honours_rollover_credit_like_single_spend() {
                 },
             ],
         ),
-        Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED))
     );
     assert_eq!(
         h.client.get_asset_budget(&id(&h.env, "agent"), &xlm).spent,
@@ -3716,7 +3763,7 @@ mod window_boundary_tests {
         let res = h
             .client
             .try_consume(&h.owner, &id(&h.env, "boundary"), &600);
-        assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+        assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
     }
 
     #[test]
@@ -3830,7 +3877,7 @@ mod window_boundary_tests {
 
         // Cannot spend more in period 4
         let res = h.client.try_consume(&h.owner, &id(&h.env, "gap"), &1);
-        assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+        assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
     }
 
     #[test]
@@ -3951,6 +3998,120 @@ fn named_budget_error_codes_are_wire_stable() {
         BudgetError::from(Error::BUDGET_LIMIT_EXCEEDED),
         BudgetError::BUDGET_LIMIT_EXCEEDED
     );
+    // The three granular codes are mirrored in both tables too.
+    assert_eq!(Error::BUDGET_NOT_ACTIVE.code(), 45);
+    assert_eq!(Error::BUDGET_DAILY_LIMIT_EXCEEDED.code(), 97);
+    assert_eq!(Error::BUDGET_TOTAL_EXCEEDED.code(), 98);
+    assert_eq!(BudgetError::BUDGET_NOT_ACTIVE.code(), 45);
+    assert_eq!(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED.code(), 97);
+    assert_eq!(BudgetError::BUDGET_TOTAL_EXCEEDED.code(), 98);
+    assert_eq!(
+        BudgetError::from(Error::BUDGET_NOT_ACTIVE),
+        BudgetError::BUDGET_NOT_ACTIVE
+    );
+    assert_eq!(
+        Error::from(BudgetError::BUDGET_NOT_ACTIVE),
+        Error::BUDGET_NOT_ACTIVE
+    );
+    assert_eq!(
+        BudgetError::from(Error::BUDGET_DAILY_LIMIT_EXCEEDED),
+        BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+    );
+    assert_eq!(
+        Error::from(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED),
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED
+    );
+    assert_eq!(
+        BudgetError::from(Error::BUDGET_TOTAL_EXCEEDED),
+        BudgetError::BUDGET_TOTAL_EXCEEDED
+    );
+    assert_eq!(
+        Error::from(BudgetError::BUDGET_TOTAL_EXCEEDED),
+        Error::BUDGET_TOTAL_EXCEEDED
+    );
+    // The wire names are the published form an off-chain catalogue keys on.
+    assert_eq!(
+        BudgetError::BUDGET_NOT_ACTIVE.wire_name(),
+        "BUDGET_NOT_ACTIVE"
+    );
+    assert_eq!(
+        BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED.wire_name(),
+        "BUDGET_DAILY_LIMIT_EXCEEDED"
+    );
+    assert_eq!(
+        BudgetError::BUDGET_TOTAL_EXCEEDED.wire_name(),
+        "BUDGET_TOTAL_EXCEEDED"
+    );
+}
+
+#[test]
+fn overspend_on_a_recurring_window_reports_the_daily_limit_code() {
+    let h = setup();
+    let bid = id(&h.env, "daily-cap");
+    h.client
+        .allocate(&h.owner, &bid, &1_000, &Period::Daily, &false, &0);
+    h.client.consume(&h.owner, &bid, &1_000);
+    let res = h.client.try_consume(&h.owner, &bid, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
+    // The exact published code, not just the variant identity.
+    assert_eq!(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED.code(), 97);
+    // Nothing moved: the window's ledger still holds the authorized spend.
+    assert_eq!(h.client.get(&bid).spent, 1_000);
+    // The refusal clears once the window rolls.
+    h.env.ledger().set_timestamp(1_000 + DAY);
+    assert_eq!(h.client.consume(&h.owner, &bid, &1_000), 0);
+
+    // A windowed per-asset allowance reports the same window-limit code.
+    let token = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &bid, &token, &50, &3_600);
+    h.client.check_and_record_spend(&h.owner, &bid, &token, &50);
+    let res = h
+        .client
+        .try_check_and_record_spend(&h.owner, &bid, &token, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
+}
+
+#[test]
+fn overspend_on_a_one_shot_envelope_reports_the_total_code() {
+    let h = setup();
+    let bid = id(&h.env, "total-cap");
+    h.client
+        .allocate(&h.owner, &bid, &1_000, &Period::None, &false, &0);
+    h.client.consume(&h.owner, &bid, &1_000);
+    let res = h.client.try_consume(&h.owner, &bid, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
+    assert_eq!(BudgetError::BUDGET_TOTAL_EXCEEDED.code(), 98);
+    assert_eq!(h.client.get(&bid).spent, 1_000);
+    // No window exists to roll: the depletion does not clear with time.
+    h.env.ledger().set_timestamp(1_000 + 30 * DAY);
+    let res = h.client.try_consume(&h.owner, &bid, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
+}
+
+#[test]
+fn spend_before_a_scheduled_start_reports_not_active() {
+    let h = setup();
+    let bid = id(&h.env, "pending");
+    h.client.allocate_scheduled(
+        &h.owner,
+        &bid,
+        &1_000,
+        &Period::None,
+        &false,
+        &(1_000 + DAY),
+        &0,
+    );
+    let res = h.client.try_consume(&h.owner, &bid, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_NOT_ACTIVE)));
+    assert_eq!(BudgetError::BUDGET_NOT_ACTIVE.code(), 45);
+    assert_eq!(
+        BudgetError::BUDGET_NOT_ACTIVE.wire_name(),
+        "BUDGET_NOT_ACTIVE"
+    );
+    // Distinct from a closed window: the same budget spends once it starts.
+    h.env.ledger().set_timestamp(1_000 + DAY);
+    assert_eq!(h.client.consume(&h.owner, &bid, &1_000), 0);
 }
 
 #[test]
@@ -3975,16 +4136,16 @@ fn overspend_returns_exceeded_spend_limit_and_records_nothing() {
         .allocate(&h.owner, &bid, &1_000, &Period::None, &false, &0);
     h.client.consume(&h.owner, &bid, &900);
     let res = h.client.try_consume(&h.owner, &bid, &101);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
     assert_eq!(h.client.get(&bid).spent, 900);
 
-    // Per-asset limit breaches report the same named code.
+    // A windowless per-asset limit is likewise an absolute depletion.
     let token = Address::generate(&h.env);
     h.client.set_budget_limit(&h.owner, &bid, &token, &50, &0);
     let res = h
         .client
         .try_check_and_record_spend(&h.owner, &bid, &token, &51);
-    assert_eq!(res, Err(Ok(BudgetError::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
 }
 
 #[test]
@@ -4174,7 +4335,7 @@ fn window_does_not_roll_one_second_before_the_boundary() {
     h.client.consume(&h.owner, &bid, &400);
     assert_eq!(
         h.client.try_consume(&h.owner, &bid, &1),
-        Err(Ok(BudgetError::BudgetLimitExceeded))
+        Err(Ok(BudgetError::BudgetDailyLimitExceeded))
     );
 }
 
@@ -4277,7 +4438,7 @@ fn early_reset_re_anchors_the_window_and_defers_the_next_rollover() {
     assert!(!h.client.window_status(&bid).rolled_over);
     assert_eq!(
         h.client.try_consume(&h.owner, &bid, &301),
-        Err(Ok(BudgetError::BudgetLimitExceeded))
+        Err(Ok(BudgetError::BudgetDailyLimitExceeded))
     );
 
     // One full window after the reset, it does.
@@ -4333,7 +4494,7 @@ fn custom_period_rolls_on_its_own_interval() {
     h.env.ledger().set_timestamp(T0 + 3_599);
     assert_eq!(
         h.client.try_consume(&h.owner, &bid, &1),
-        Err(Ok(BudgetError::BudgetLimitExceeded))
+        Err(Ok(BudgetError::BudgetDailyLimitExceeded))
     );
     h.env.ledger().set_timestamp(T0 + 3_600);
     assert_eq!(h.client.consume(&h.owner, &bid, &100), 0);
@@ -4478,4 +4639,564 @@ fn budget_rollover_exceeded_is_wire_stable_from_the_budget_contract() {
     };
     assert_eq!(code, Error::BUDGET_ROLLOVER_EXCEEDED.code());
     assert_eq!(code, BudgetError::BUDGET_ROLLOVER_EXCEEDED.code());
+}
+
+// ---------------------------------------------------------------------------
+// COMPREHENSIVE EDGE-CASE TESTS FOR SPENDING LIMITS
+// (Issue #653: financial safety and boundary conditions)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn consume_exactly_at_limit_boundary() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    // Consume exactly the limit
+    let rem = h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000);
+    assert_eq!(rem, 0);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.spent, 1_000);
+    assert_eq!(b.limit, 1_000);
+    // Any further consume fails
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
+}
+
+#[test]
+fn consume_one_past_limit_fails() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &999);
+    // Try to consume 2 when only 1 remains
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &2);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
+    // Exactly 1 more is allowed
+    let rem = h.client.consume(&h.owner, &id(&h.env, "eng"), &1);
+    assert_eq!(rem, 0);
+}
+
+#[test]
+fn consume_with_maximum_i128_limit() {
+    let h = setup();
+    let max_safe = i128::MAX / 2;
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &max_safe,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let rem = h
+        .client
+        .consume(&h.owner, &id(&h.env, "eng"), &(max_safe / 2));
+    assert_eq!(rem, max_safe - max_safe / 2);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.spent, max_safe / 2);
+}
+
+#[test]
+fn consume_overflow_on_sum_rejected() {
+    let h = setup();
+    // Allocate a large limit that leaves room for detection
+    let limit = i128::MAX - 100;
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &limit,
+        &Period::None,
+        &false,
+        &0,
+    );
+    // Spend most of it
+    h.client
+        .consume(&h.owner, &id(&h.env, "eng"), &(limit - 50));
+    // Try to spend 100; remaining is 50, so this exceeds the limit
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &100);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
+}
+
+#[test]
+fn multiple_consumes_accumulate_correctly() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let rem1 = h.client.consume(&h.owner, &id(&h.env, "eng"), &100);
+    assert_eq!(rem1, 900);
+    let rem2 = h.client.consume(&h.owner, &id(&h.env, "eng"), &250);
+    assert_eq!(rem2, 650);
+    let rem3 = h.client.consume(&h.owner, &id(&h.env, "eng"), &650);
+    assert_eq!(rem3, 0);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.spent, 1_000);
+}
+
+#[test]
+fn window_rollover_resets_spent_to_zero() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::Daily,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000);
+    let b1: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b1.spent, 1_000);
+    assert_eq!(b1.window_start, 1_000);
+
+    // Advance exactly one day
+    h.env.ledger().set_timestamp(1_000 + DAY);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_000);
+    let b2: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b2.spent, 0, "spent should reset at window boundary");
+    assert_eq!(b2.window_start, 1_000 + DAY, "window_start should advance");
+}
+
+#[test]
+fn window_rollover_just_before_boundary_does_not_reset() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::Daily,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000);
+
+    // Advance to one second before the boundary
+    h.env.ledger().set_timestamp(1_000 + DAY - 1);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.spent, 1_000, "spent should not reset before boundary");
+    assert_eq!(b.window_start, 1_000, "window_start should not change");
+}
+
+#[test]
+fn window_rollover_just_after_boundary_still_resets() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::Daily,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000);
+
+    // Advance to one second after the boundary
+    h.env.ledger().set_timestamp(1_000 + DAY + 1);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_000);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.spent, 0, "spent should still be reset");
+    assert_eq!(b.window_start, 1_000 + DAY);
+}
+
+#[test]
+fn rollover_with_maximum_accumulated_credit() {
+    let h = setup();
+    let max_safe = i128::MAX / 10;
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &max_safe,
+        &Period::Weekly,
+        &true,
+        &0,
+    );
+    // Don't spend anything; full allocation rolls over
+    h.env.ledger().set_timestamp(1_000 + WEEK);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 2 * max_safe);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.rollover_credit, max_safe);
+}
+
+#[test]
+fn rollover_cap_prevents_unlimited_accumulation() {
+    let h = setup();
+    // Weekly budget with rollover capped at 500
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::Weekly,
+        &true,
+        &0,
+    );
+    h.client.set_recurrence(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &Period::Weekly,
+        &0,
+        &true,
+        &500, // rollover_cap
+        &0,   // rollover_max_bps
+    );
+
+    // Let five weeks pass untouched
+    h.env.ledger().set_timestamp(1_000 + 5 * WEEK);
+    // Without cap: 1000 + 1000 + 1000 + 1000 + 1000 = 5000
+    // With cap at 500: 1000 + 500 = 1500
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_500);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.rollover_credit, 500);
+}
+
+#[test]
+fn monthly_period_window_boundaries() {
+    let h = setup();
+    let start_month = 1_000u64;
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &2_000,
+        &Period::Monthly,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &2_000);
+
+    // One month later
+    let next_month = start_month + astroid_shared::constants::SECONDS_PER_MONTH;
+    h.env.ledger().set_timestamp(next_month);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 2_000);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.spent, 0);
+}
+
+#[test]
+fn custom_period_respects_interval() {
+    let h = setup();
+    allocate(&h, "agent", 1_000, Period::None, false);
+    // Set a custom 2-hour window
+    h.client.set_recurrence(
+        &h.owner,
+        &id(&h.env, "agent"),
+        &Period::Custom,
+        &7_200, // 2 hours in seconds
+        &false,
+        &0,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "agent"), &1_000);
+
+    // 1 hour 59 minutes later: not yet reset
+    h.env.ledger().set_timestamp(1_000 + 7_199);
+    assert_eq!(h.client.remaining(&id(&h.env, "agent")), 0);
+
+    // Exactly 2 hours later: reset
+    h.env.ledger().set_timestamp(1_000 + 7_200);
+    assert_eq!(h.client.remaining(&id(&h.env, "agent")), 1_000);
+}
+
+#[test]
+fn expired_budget_at_exact_expiry_timestamp() {
+    let h = setup();
+    let expiry = 10_000u64;
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &expiry,
+    );
+    // At one second before expiry, spending works
+    h.env.ledger().set_timestamp(expiry - 1);
+    let rem = h.client.consume(&h.owner, &id(&h.env, "eng"), &100);
+    assert_eq!(rem, 900);
+
+    // At exact expiry timestamp, consumption is rejected
+    h.env.ledger().set_timestamp(expiry);
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
+    assert_eq!(res, Err(Ok(BudgetError::BudgetExpired)));
+
+    // After expiry, still rejected
+    h.env.ledger().set_timestamp(expiry + 1);
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
+    assert_eq!(res, Err(Ok(BudgetError::BudgetExpired)));
+}
+
+#[test]
+fn set_limit_at_exact_spent_boundary() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &750);
+
+    // Setting limit to exactly spent amount is allowed
+    h.client.set_limit(&h.owner, &id(&h.env, "eng"), &750);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.limit, 750);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 0);
+
+    // Cannot set below spent
+    let res = h.client.try_set_limit(&h.owner, &id(&h.env, "eng"), &749);
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
+#[test]
+fn transfer_allocation_exact_boundary() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "ops"),
+        &500,
+        &Period::None,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &800);
+
+    // Transfer exactly the remaining amount
+    let available = 1_000 - 800;
+    h.client
+        .transfer_allocation(&h.owner, &id(&h.env, "eng"), &id(&h.env, "ops"), &available);
+
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 0);
+    assert_eq!(h.client.remaining(&id(&h.env, "ops")), 500 + available);
+
+    // Cannot transfer more
+    let res =
+        h.client
+            .try_transfer_allocation(&h.owner, &id(&h.env, "eng"), &id(&h.env, "ops"), &1);
+    assert_eq!(res, Err(Ok(Error::BUDGET_TOTAL_EXCEEDED)));
+}
+
+#[test]
+fn multiple_period_transitions_settle_correctly() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::Weekly, true);
+
+    // Skip 10 weeks without touching the budget
+    h.env.ledger().set_timestamp(1_000 + 10 * WEEK);
+
+    // Should settle all 10 periods at once
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_000 + 10_000);
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.rollover_credit, 10_000);
+    assert_eq!(b.window_start, 1_000 + 10 * WEEK);
+}
+
+#[test]
+fn rollover_with_partial_spend_across_periods() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::Weekly, true);
+
+    // Period 1: spend 300, 700 carries over
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &300);
+    h.env.ledger().set_timestamp(1_000 + WEEK);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_700);
+
+    // Period 2: spend 1500
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &1_500);
+    h.env.ledger().set_timestamp(1_000 + 2 * WEEK);
+    // After period 2 ends with 200 unspent, it carries over to period 3
+    // Period 3 starts with 1000 + 200 = 1200 capacity
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_200);
+
+    // Period 3: starts with 200 rollover credit
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.rollover_credit, 200);
+    assert_eq!(b.spent, 0);
+}
+
+#[test]
+fn frozen_then_unfrozen_budget_still_tracks_spent() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &300);
+    h.client.freeze(&h.owner, &id(&h.env, "eng"));
+    let b_frozen: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b_frozen.spent, 300);
+
+    h.client.unfreeze(&h.owner, &id(&h.env, "eng"));
+    let b_unfrozen: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b_unfrozen.spent, 300);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 700);
+}
+
+#[test]
+fn reset_clears_exactly_spent_counter() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &5_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &4_750);
+    h.client.reset(&h.owner, &id(&h.env, "eng"));
+
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.spent, 0);
+    assert_eq!(b.limit, 5_000);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 5_000);
+}
+
+#[test]
+fn consume_with_zero_remaining_after_exact_spend() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    // This is the exact boundary case
+    let rem = h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000);
+    assert_eq!(rem, 0);
+    // Verify the internal state matches
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.spent, 1_000);
+    assert_eq!(b.limit, 1_000);
+}
+
+#[test]
+fn monthly_period_with_multiple_rollovers() {
+    let h = setup();
+    let month_secs = astroid_shared::constants::SECONDS_PER_MONTH;
+    allocate(&h, "eng", 3_000, Period::Monthly, true);
+
+    // Month 1: spend 1000
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &1_000);
+    h.env.ledger().set_timestamp(1_000 + month_secs);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 5_000); // 3000 + 2000 rollover
+
+    // Month 2: spend all 5000
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &5_000);
+    h.env.ledger().set_timestamp(1_000 + 2 * month_secs);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 3_000); // back to base
+
+    // Month 3: untouched
+    h.env.ledger().set_timestamp(1_000 + 3 * month_secs);
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 6_000); // 3000 + 3000 rollover
+}
+
+#[test]
+fn schedule_budget_start_time_enforced() {
+    let h = setup();
+    h.client.allocate_scheduled(
+        &h.owner,
+        &id(&h.env, "future"),
+        &1_000,
+        &Period::None,
+        &false,
+        &5_000, // start_at
+        &0,     // expires_at
+    );
+    // Before start_at, budget exists but cannot be spent from
+    h.env.ledger().set_timestamp(4_999);
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "future"), &100);
+    assert!(res.is_err());
+
+    // At start_at, spending begins
+    h.env.ledger().set_timestamp(5_000);
+    let rem = h.client.consume(&h.owner, &id(&h.env, "future"), &100);
+    assert_eq!(rem, 900);
+}
+
+#[test]
+fn schedule_budget_expired_before_start_rejected() {
+    let h = setup();
+    // Attempt: start_at 5000, expires_at 4999 (expires before start)
+    let res = h.client.try_allocate_scheduled(
+        &h.owner,
+        &id(&h.env, "bad"),
+        &1_000,
+        &Period::None,
+        &false,
+        &5_000,
+        &4_999,
+    );
+    assert_eq!(res, Err(Ok(Error::InvalidTimeWindow)));
+}
+
+#[test]
+fn rollover_percentage_bps_calculation() {
+    let h = setup();
+    // Allocate with 50% rollover (5000 bps = 50%)
+    h.client.allocate_with_rollover(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::Weekly,
+        &true,
+        &5_000,
+        &0, // no absolute cap
+        &0, // expires_at
+    );
+
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &600);
+    h.env.ledger().set_timestamp(1_000 + WEEK);
+    // Unspent is 400; 50% of 400 = 200
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 1_200); // 1000 + 200
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.rollover_credit, 200);
+}
+
+#[test]
+fn zero_budget_allocation_rejected() {
+    let h = setup();
+    let res = h
+        .client
+        .try_allocate(&h.owner, &id(&h.env, "eng"), &0, &Period::None, &false, &0);
+    assert_eq!(res, Err(Ok(Error::InvalidAmount)));
+}
+
+#[test]
+fn negative_budget_allocation_rejected() {
+    let h = setup();
+    let res = h
+        .client
+        .try_allocate(&h.owner, &id(&h.env, "eng"), &-1, &Period::None, &false, &0);
+    assert_eq!(res, Err(Ok(Error::InvalidAmount)));
 }

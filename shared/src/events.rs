@@ -348,6 +348,16 @@ pub enum ContractEvent {
     },
     /// A per-asset velocity ceiling was removed from a wallet.
     WalletVelocityLimitCleared { wallet_id: u64, asset: Address },
+    /// A transfer was blocked by a wallet's rolling spending velocity guardrail
+    /// (Issue #588).
+    WalletVelocityLimitExceeded {
+        wallet_id: u64,
+        asset: Address,
+        attempted_amount: i128,
+        current_spent: i128,
+        max_amount: i128,
+        window_seconds: u64,
+    },
     /// A per-wallet rate limit was set. A `window_seconds` of `0` reports that
     /// the limit was disabled and its usage cleared; a `0` cap means that
     /// dimension is unlimited.
@@ -458,6 +468,13 @@ pub enum ContractEvent {
     },
     /// A policy rejected a transfer.
     PolicyViolation { policy_id: String, reason: Symbol },
+    /// A policy rejected a transfer because its configured duration expired
+    /// (`checked_at >= expired_at`, Issue #587).
+    PolicyExpired {
+        policy_id: String,
+        expired_at: u64,
+        checked_at: u64,
+    },
     /// An escrow was created and funded: custody of the listed assets moved
     /// from the sender to the contract (Issue #292).
     EscrowCreated {
@@ -661,6 +678,26 @@ pub fn publish(env: &Env, event: ContractEvent) {
                 (wallet_id, asset),
             );
         }
+        ContractEvent::WalletVelocityLimitExceeded {
+            wallet_id,
+            asset,
+            attempted_amount,
+            current_spent,
+            max_amount,
+            window_seconds,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "WalletVelocityLimitExceeded"),),
+                (
+                    wallet_id,
+                    asset,
+                    attempted_amount,
+                    current_spent,
+                    max_amount,
+                    window_seconds,
+                ),
+            );
+        }
         ContractEvent::WalletRateLimitSet {
             wallet_id,
             max_volume,
@@ -762,6 +799,16 @@ pub fn publish(env: &Env, event: ContractEvent) {
         ContractEvent::PolicyViolation { policy_id, reason } => {
             env.events()
                 .publish((Symbol::new(env, "PolicyViolation"),), (policy_id, reason));
+        }
+        ContractEvent::PolicyExpired {
+            policy_id,
+            expired_at,
+            checked_at,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyExpired"),),
+                (policy_id, expired_at, checked_at),
+            );
         }
         ContractEvent::TreasuryFrozen { org } => {
             env.events()
@@ -1953,6 +2000,43 @@ pub fn wallet_velocity_limit_cleared(env: &Env, wallet_id: u64, asset: &Address)
         ContractEvent::WalletVelocityLimitCleared {
             wallet_id,
             asset: asset.clone(),
+        },
+    );
+}
+
+/// `WalletVelocityLimitExceeded` — canonical builder when a transfer breaches
+/// the rolling spending velocity guardrail (Issue #588).
+pub fn wallet_velocity_limit_exceeded(
+    env: &Env,
+    wallet_id: u64,
+    asset: &Address,
+    attempted_amount: i128,
+    current_spent: i128,
+    max_amount: i128,
+    window_seconds: u64,
+) {
+    publish(
+        env,
+        ContractEvent::WalletVelocityLimitExceeded {
+            wallet_id,
+            asset: asset.clone(),
+            attempted_amount,
+            current_spent,
+            max_amount,
+            window_seconds,
+        },
+    );
+}
+
+/// `PolicyExpired` — canonical builder when a time-bounded policy expires
+/// (`checked_at >= expired_at`, Issue #587).
+pub fn policy_expired(env: &Env, policy_id: &String, expired_at: u64, checked_at: u64) {
+    publish(
+        env,
+        ContractEvent::PolicyExpired {
+            policy_id: policy_id.clone(),
+            expired_at,
+            checked_at,
         },
     );
 }

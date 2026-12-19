@@ -43,6 +43,8 @@ pub mod policy_workflow;
 #[cfg(test)]
 pub mod proposal_integration;
 #[cfg(test)]
+pub mod proposal_policy_validation;
+#[cfg(test)]
 pub mod proposal_timelock;
 #[cfg(test)]
 pub mod proposal_to_wallet_execution;
@@ -62,3 +64,5 @@ pub mod upgrade_validation;
 pub mod wallet_policy_violation_events;
 #[cfg(test)]
 pub mod wallet_registry_upgrade;
+#[cfg(test)]
+pub mod wallet_velocity_guardrail;

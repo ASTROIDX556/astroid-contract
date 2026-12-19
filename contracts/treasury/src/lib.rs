@@ -1387,6 +1387,7 @@ impl TreasuryContract {
                 events::treasury_emergency_sweep(&env, &caller, &recovery, &asset, amount);
                 Self::emit_withdrawn(&env, &t, &recovery, &asset, amount, 0);
             }
+            Self::invalidate_cached_balance(&env, &asset);
             report.push_back(SweptAsset {
                 asset: asset.clone(),
                 amount,
