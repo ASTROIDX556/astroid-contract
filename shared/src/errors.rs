@@ -183,6 +183,10 @@ pub enum Error {
     InvalidAddress = 37,
     /// MODULE_ALREADY_REGISTERED: a module identifier is already registered in the registry.
     ModuleAlreadyRegistered = 38,
+    /// UNAUTHORIZED_UPGRADE: a contract upgrade was invoked by a caller other
+    /// than the designated multisig governance contract registered in the
+    /// registry (Issue #589).
+    UnauthorizedUpgrade = 39,
 
     // --- Budget (40-49) ---
     /// The spend would breach the budget: the per-asset limit for this token,
@@ -415,7 +419,7 @@ pub enum Error {
     /// emergency stop apart from an ordinary role failure.
     UnauthorizedCancellation = 95,
 
-    // --- Budget rollover and window/total limits (96-98) ---
+    // --- Budget rollover and window/total limits (96-99) ---
     /// BUDGET_ROLLOVER_EXCEEDED: a budget rollover would settle more periods
     /// than the protocol's bounded catch-up window permits, or would push the
     /// accumulated rollover credit past the effective cap in a single
@@ -443,13 +447,24 @@ pub enum Error {
     /// with the passage of time. Code 98 is the next free slot and is never
     /// reused.
     BudgetTotalExceeded = 98,
+    /// INVALID_ROLLOVER_PERIOD: rollover was enabled on a budget (or a
+    /// per-asset limit) that has no recurring period to roll over into — a
+    /// `Period::None` one-shot envelope, a `Custom` cadence whose
+    /// interval was never supplied, or a per-asset limit with a zero-second
+    /// window. Nothing is written. Distinct from
+    /// [`Error::InvalidRolloverConfig`] (47), which reports a malformed
+    /// rollover *setting* (percentage or cap) on a budget that does recur,
+    /// and from [`Error::BudgetRolloverExceeded`] (96), which reports a
+    /// rollover that would settle too much at once. Code 99 is the next free
+    /// slot and is never reused.
+    InvalidRolloverPeriod = 99,
 }
 
 impl Error {
     /// Every variant the protocol can report, in the order the enum declares
     /// them. The audit walks this list, so a variant added to (or removed from)
     /// the enum without a matching entry fails `error_code_table_is_frozen`.
-    pub const ALL: [Error; 82] = [
+    pub const ALL: [Error; 84] = [
         // --- Generic / lifecycle (1-6) ---
         Error::NotFound,
         Error::AlreadyExists,
@@ -482,6 +497,7 @@ impl Error {
         Error::VersionAlreadyExists,
         Error::InvalidAddress,
         Error::ModuleAlreadyRegistered,
+        Error::UnauthorizedUpgrade,
         // --- Budget (40-47) ---
         Error::BudgetExceeded,
         Error::BudgetFrozen,
@@ -540,10 +556,11 @@ impl Error {
         Error::EmergencySweepUnauthorized,
         // --- Escrow continuation (95) ---
         Error::UnauthorizedCancellation,
-        // --- Budget rollover and window/total limits (96-98) ---
+        // --- Budget rollover and window/total limits (96-99) ---
         Error::BudgetRolloverExceeded,
         Error::BudgetDailyLimitExceeded,
         Error::BudgetTotalExceeded,
+        Error::InvalidRolloverPeriod,
     ];
 
     /// The `u32` code this variant carries on the wire.
@@ -605,6 +622,7 @@ impl Error {
             Error::VersionAlreadyExists => "VERSION_ALREADY_EXISTS",
             Error::InvalidAddress => "INVALID_ADDRESS",
             Error::ModuleAlreadyRegistered => "MODULE_ALREADY_REGISTERED",
+            Error::UnauthorizedUpgrade => "UNAUTHORIZED_UPGRADE",
             // --- Budget (40-47) ---
             Error::BudgetExceeded => "BUDGET_EXCEEDED",
             Error::BudgetFrozen => "BUDGET_FROZEN",
@@ -664,10 +682,11 @@ impl Error {
             Error::EmergencySweepUnauthorized => "EMERGENCY_SWEEP_UNAUTHORIZED",
             // --- Escrow continuation (95-99) ---
             Error::UnauthorizedCancellation => "UNAUTHORIZED_CANCELLATION",
-            // --- Budget rollover and window/total limits (96-98) ---
+            // --- Budget rollover and window/total limits (96-99) ---
             Error::BudgetRolloverExceeded => "BUDGET_ROLLOVER_EXCEEDED",
             Error::BudgetDailyLimitExceeded => "BUDGET_DAILY_LIMIT_EXCEEDED",
             Error::BudgetTotalExceeded => "BUDGET_TOTAL_EXCEEDED",
+            Error::InvalidRolloverPeriod => "INVALID_ROLLOVER_PERIOD",
         }
     }
 }
@@ -703,6 +722,14 @@ impl Error {
     /// named alias of [`Error::BudgetExceeded`] (40); no code changed.
     #[allow(non_upper_case_globals)]
     pub const ExceededSpendLimit: Error = Error::BudgetExceeded;
+
+    /// SPENDING_LIMIT_EXCEEDED (Issue #583): the shared name for a spend that
+    /// would breach a budget's spending limit. A named alias of
+    /// [`Error::BudgetExceeded`] (40), so the code every existing consumer
+    /// decodes is unchanged. Its counterpart for a lapsed window is the
+    /// [`Error::BudgetExpired`] variant (44).
+    #[allow(non_upper_case_globals)]
+    pub const SpendingLimitExceeded: Error = Error::BudgetExceeded;
 
     /// INVALID_ALLOCATION (Issue #519): an allocation is malformed — a
     /// non-positive amount, an unregistered destination, or a split that does
@@ -893,6 +920,10 @@ pub enum BudgetError {
     /// [`BudgetError::BudgetDailyLimitExceeded`] (97): this refusal does not
     /// clear with the passage of time.
     BudgetTotalExceeded = 98,
+    /// INVALID_ROLLOVER_PERIOD: rollover was enabled on a budget or per-asset
+    /// limit that never recurs, so there is no next period to carry unspent
+    /// allowance into. Mirrors [`Error::InvalidRolloverPeriod`] (99) exactly.
+    InvalidRolloverPeriod = 99,
 }
 
 impl BudgetError {
@@ -900,7 +931,7 @@ impl BudgetError {
     /// declares them. The audit walks this list, so a variant added to (or
     /// removed from) the enum without a matching entry fails
     /// `budget_error_table_is_frozen`.
-    pub const ALL: [BudgetError; 18] = [
+    pub const ALL: [BudgetError; 19] = [
         BudgetError::NotFound,
         BudgetError::Unauthorized,
         BudgetError::InvalidInput,
@@ -919,6 +950,7 @@ impl BudgetError {
         BudgetError::BudgetRolloverExceeded,
         BudgetError::BudgetDailyLimitExceeded,
         BudgetError::BudgetTotalExceeded,
+        BudgetError::InvalidRolloverPeriod,
     ];
 
     /// The `u32` code this variant carries on the wire, identical to the value
@@ -952,6 +984,7 @@ impl BudgetError {
             BudgetError::BudgetRolloverExceeded => "BUDGET_ROLLOVER_EXCEEDED",
             BudgetError::BudgetDailyLimitExceeded => "BUDGET_DAILY_LIMIT_EXCEEDED",
             BudgetError::BudgetTotalExceeded => "BUDGET_TOTAL_EXCEEDED",
+            BudgetError::InvalidRolloverPeriod => "INVALID_ROLLOVER_PERIOD",
         }
     }
 
@@ -964,6 +997,12 @@ impl BudgetError {
     /// [`BudgetError::BudgetExceeded`] (code 40) for the budget spend table.
     #[allow(non_upper_case_globals)]
     pub const ExceededSpendLimit: BudgetError = BudgetError::BudgetExceeded;
+
+    /// SPENDING_LIMIT_EXCEEDED (Issue #583): named alias of
+    /// [`BudgetError::BudgetExceeded`] (code 40), matching
+    /// [`Error::SpendingLimitExceeded`].
+    #[allow(non_upper_case_globals)]
+    pub const SpendingLimitExceeded: BudgetError = BudgetError::BudgetExceeded;
 
     /// INVALID_ALLOCATION (Issue #519): named alias of
     /// [`BudgetError::InvalidInput`] (code 4). Keeps the budget and wallet
@@ -1020,8 +1059,8 @@ impl BudgetError {
 /// declaration order. Kept as a literal so a renumber or a reissued slot is
 /// caught by `budget_error_codes_are_frozen_and_unique` rather than passing
 /// silently.
-pub const BUDGET_ERROR_CODES: [u32; 18] = [
-    1, 3, 4, 11, 12, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 96, 97, 98,
+pub const BUDGET_ERROR_CODES: [u32; 19] = [
+    1, 3, 4, 11, 12, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 96, 97, 98, 99,
 ];
 
 impl From<Error> for BudgetError {
@@ -1045,6 +1084,7 @@ impl From<Error> for BudgetError {
             Error::BudgetRolloverExceeded => Self::BudgetRolloverExceeded,
             Error::BudgetDailyLimitExceeded => Self::BudgetDailyLimitExceeded,
             Error::BudgetTotalExceeded => Self::BudgetTotalExceeded,
+            Error::InvalidRolloverPeriod => Self::InvalidRolloverPeriod,
             Error::InvalidState => Self::InvalidInput,
             _ => Self::InvalidInput,
         }
@@ -1072,6 +1112,7 @@ impl From<BudgetError> for Error {
             BudgetError::BudgetRolloverExceeded => Self::BudgetRolloverExceeded,
             BudgetError::BudgetDailyLimitExceeded => Self::BudgetDailyLimitExceeded,
             BudgetError::BudgetTotalExceeded => Self::BudgetTotalExceeded,
+            BudgetError::InvalidRolloverPeriod => Self::InvalidRolloverPeriod,
         }
     }
 }
@@ -1197,6 +1238,10 @@ impl From<MilestoneError> for Error {
 
 /// Alias for the canonical protocol contract error type [`Error`].
 pub type ContractError = Error;
+
+/// Alias for [`Error`] under the protocol-wide name used by the checked math
+/// helpers in [`math`](crate::math).
+pub type AstroidError = Error;
 
 pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
 pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
