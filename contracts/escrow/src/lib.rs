@@ -218,11 +218,12 @@ pub fn calculate_vested_amount(
             if current_time >= schedule.end_time {
                 return Ok(amount);
             }
-            let total_duration = (schedule.end_time - schedule.start_time) as i128;
+            let total_duration =
+                checked_sub(schedule.end_time as i128, schedule.start_time as i128)?;
             if total_duration == 0 {
                 return Ok(amount);
             }
-            let elapsed = (current_time - schedule.start_time) as i128;
+            let elapsed = checked_sub(current_time as i128, schedule.start_time as i128)?;
             let vested = checked_div(checked_mul(amount, elapsed)?, total_duration)?;
             Ok(vested)
         }
