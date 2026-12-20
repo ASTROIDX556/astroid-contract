@@ -3619,24 +3619,27 @@ fn multi_admin_and_multisig_contract_upgrade_authorization() {
     let h1 = hash(&h.env, 201);
     let h2 = hash(&h.env, 202);
 
-    // Stranger attempting upgrade is rejected with Unauthorized at Gate 1
+    // While a multisig governance contract is configured, any non-multisig caller
+    // (stranger or direct admin) is rejected at Gate 1 with UnauthorizedUpgrade (#589).
     assert_eq!(
         h.member.try_upgrade(&stranger, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
-    // Admin2 is authorized at Gate 1; if hash is unapproved, rejected with Unauthorized
     assert_eq!(
         h.member.try_upgrade(&admin2, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
-    // Member approves Wasm hash for Organization
+    // Member approves Wasm hash for Organization via admin2
     h.member
         .add_approved_wasm(&admin2, &ModuleKind::Organization, &h1);
 
-    // Admin2 passes Gate 1 (auth and approval); fails at Gate 2 (NotFound in version map)
-    assert_eq!(h.member.try_upgrade(&admin2, &h1), Err(Ok(Error::NotFound)));
+    // Even with an approved hash, direct admin2 upgrade is rejected while multisig is set
+    assert_eq!(
+        h.member.try_upgrade(&admin2, &h1),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
 
     // Multisig passes Gate 1: if hash unapproved, Unauthorized
     assert_eq!(
@@ -3654,17 +3657,22 @@ fn multi_admin_and_multisig_contract_upgrade_authorization() {
         Err(Ok(Error::NotFound))
     );
 
-    // Removing admin2 revokes their upgrade authorization; fails at Gate 1 even for approved hash
+    // Removing admin2 keeps them rejected while multisig is still configured
     h.member.remove_admin(&h.admin, &admin2);
     assert_eq!(
         h.member.try_upgrade(&admin2, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
     // Removing multisig revokes multisig upgrade authorization
     h.member.remove_multisig(&h.admin);
     assert_eq!(
         h.member.try_upgrade(&multisig, &h2),
+        Err(Ok(Error::Unauthorized))
+    );
+    // And removed admin2 remains unauthorized even after multisig is removed
+    assert_eq!(
+        h.member.try_upgrade(&admin2, &h1),
         Err(Ok(Error::Unauthorized))
     );
 }

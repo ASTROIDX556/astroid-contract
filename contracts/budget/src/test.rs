@@ -5204,10 +5204,22 @@ fn negative_budget_allocation_rejected() {
 #[test]
 fn verify_budgets_batch_empty_all_pass_and_partial_failure_590() {
     let h = setup();
-    h.client
-        .allocate(&h.owner, &id(&h.env, "compute"), &1_000, &Period::Daily, &false, &0);
-    h.client
-        .allocate(&h.owner, &id(&h.env, "api"), &500, &Period::Daily, &false, &0);
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "compute"),
+        &1_000,
+        &Period::Daily,
+        &false,
+        &0,
+    );
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "api"),
+        &500,
+        &Period::Daily,
+        &false,
+        &0,
+    );
 
     // Empty batch succeeds cleanly.
     let empty_res = h.client.verify_budgets_batch(&Vec::new(&h.env));
