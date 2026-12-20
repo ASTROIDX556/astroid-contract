@@ -37,7 +37,11 @@ pub mod token;
 pub mod types;
 pub mod validation;
 
-pub use errors::{ContractError, Error};
+pub use errors::{AstroidError, ContractError, Error};
+pub use math::{
+    checked_add, checked_add_u128, checked_add_u64, checked_div, checked_div_u128, checked_div_u64,
+    checked_mul, checked_mul_u128, checked_mul_u64, checked_sub, checked_sub_u128, checked_sub_u64,
+};
 
 #[cfg(test)]
 mod test;
