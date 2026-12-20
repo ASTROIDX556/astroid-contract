@@ -2847,3 +2847,41 @@ fn every_lifecycle_transition_publishes_a_standard_state_event() {
         (ProposalState::Executed as u32, ProposalState::Closed as u32)
     );
 }
+
+#[test]
+fn proposal_creation_rejects_zero_and_oversized_threshold() {
+    let h = setup(3);
+    let zero_res = h.client.try_create(
+        &h.proposer,
+        &String::from_str(&h.env, "acme"),
+        &String::from_str(&h.env, "wallet-1"),
+        &String::from_str(&h.env, "policy-1"),
+        &approver_vec(&h),
+        &dep_vec(&h, &[]),
+        &0,
+        &vec![&h.env],
+        &ProposalTiming {
+            voting_duration: 0,
+            expires_at: 10_000,
+            grace_period: 0,
+        },
+    );
+    assert_eq!(zero_res, Err(Ok(Error::InvalidThreshold)));
+
+    let oversized_res = h.client.try_create(
+        &h.proposer,
+        &String::from_str(&h.env, "acme"),
+        &String::from_str(&h.env, "wallet-1"),
+        &String::from_str(&h.env, "policy-1"),
+        &approver_vec(&h),
+        &dep_vec(&h, &[]),
+        &99,
+        &vec![&h.env],
+        &ProposalTiming {
+            voting_duration: 0,
+            expires_at: 10_000,
+            grace_period: 0,
+        },
+    );
+    assert_eq!(oversized_res, Err(Ok(Error::InvalidThreshold)));
+}

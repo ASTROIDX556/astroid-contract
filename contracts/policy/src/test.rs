@@ -5640,3 +5640,40 @@ fn zero_expiry_policy_never_expires() {
     p.check_transfer(&pid, &asset, &recipient, &100);
     p.check_transaction_pipeline(&pid, &asset, &recipient, &100);
 }
+
+#[test]
+fn unauthorized_caller_cannot_mutate_policy() {
+    let env = Env::default();
+    let owner = Address::generate(&env);
+    let intruder = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    assert!(p.try_set_enabled(&intruder, &pid, &false).is_err());
+    assert!(p.try_set_max_tx_amount(&intruder, &pid, &999).is_err());
+}
+
+#[test]
+fn policy_rejection_emits_standardized_violation_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    p.set_max_tx_amount(&owner, &pid, &100);
+    assert_eq!(
+        p.try_check_transfer(&pid, &asset, &recipient, &200),
+        Err(Ok(Error::PolicyDenied))
+    );
+
+    let expected_topic = Symbol::new(&env, "PolicyViolation");
+    let has_violation = env.events().all().iter().any(|(_, topics, _)| {
+        topics.len() == 1
+            && Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                == Some(expected_topic.clone())
+    });
+    assert!(has_violation, "PolicyViolation event must be emitted");
+}
