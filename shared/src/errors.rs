@@ -1239,6 +1239,10 @@ impl From<MilestoneError> for Error {
 /// Alias for the canonical protocol contract error type [`Error`].
 pub type ContractError = Error;
 
+/// Alias for [`Error`] under the protocol-wide name used by the checked math
+/// helpers in [`math`](crate::math).
+pub type AstroidError = Error;
+
 pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
 pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
 pub const PERIOD_NOT_ELAPSED: Error = Error::TimelockNotExpired;
