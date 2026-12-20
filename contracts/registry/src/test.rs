@@ -4433,3 +4433,39 @@ fn persistent_storage_ttl_is_extended_during_core_registry_reads() {
         "expected org TTL >= {PERSISTENT_BUMP_AMOUNT}, got {org_ttl_after}"
     );
 }
+
+#[test]
+fn registry_upgrade_requires_registered_multisig_caller_589() {
+    let (env, client, admin) = setup();
+    let multisig = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let target_hash = hash(&env, 77);
+
+    // Configure upgrade authority and approve target wasm for Organization.
+    client.set_upgrade_authority(&admin, &admin, &client.address);
+    client.add_approved_wasm(&admin, &ModuleKind::Organization, &target_hash);
+
+    // Register designated multisig governance contract.
+    client.set_multisig(&admin, &multisig);
+    assert_eq!(client.get_multisig(), Some(multisig.clone()));
+
+    // Direct owner/admin invocation is rejected with UnauthorizedUpgrade.
+    assert_eq!(
+        client.try_upgrade(&admin, &target_hash),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
+
+    // Stranger invocation is also rejected with UnauthorizedUpgrade.
+    assert_eq!(
+        client.try_upgrade(&stranger, &target_hash),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
+
+    // Multisig caller passes Gate 1 (authorization) and proceeds to Gate 2
+    // (version map lookup -> NotFound when no Organization version is published yet,
+    // proving authorization succeeded for multisig).
+    assert_eq!(
+        client.try_upgrade(&multisig, &target_hash),
+        Err(Ok(Error::NotFound))
+    );
+}

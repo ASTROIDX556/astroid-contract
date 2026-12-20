@@ -1,7 +1,7 @@
 #![cfg(test)]
 extern crate std;
 
-use crate::{AssetSpend, Budget, BudgetContract, BudgetContractClient, Period};
+use crate::{AssetSpend, Budget, BudgetCheckRequest, BudgetContract, BudgetContractClient, Period};
 use astroid_shared::constants::MAX_BATCH_TOKENS;
 use astroid_shared::errors::{BudgetError, Error};
 use astroid_shared::types::ResourceState;
@@ -5199,4 +5199,111 @@ fn negative_budget_allocation_rejected() {
         .client
         .try_allocate(&h.owner, &id(&h.env, "eng"), &-1, &Period::None, &false, &0);
     assert_eq!(res, Err(Ok(Error::InvalidAmount)));
+}
+
+#[test]
+fn verify_budgets_batch_empty_all_pass_and_partial_failure_590() {
+    let h = setup();
+    h.client
+        .allocate(&h.owner, &id(&h.env, "compute"), &1_000, &Period::Daily, &false, &0);
+    h.client
+        .allocate(&h.owner, &id(&h.env, "api"), &500, &Period::Daily, &false, &0);
+
+    // Empty batch succeeds cleanly.
+    let empty_res = h.client.verify_budgets_batch(&Vec::new(&h.env));
+    assert!(empty_res.all_passed);
+    assert_eq!(empty_res.error_code, 0);
+
+    // Multi-budget batch where every line is within limit passes.
+    let mut pass_reqs = Vec::new(&h.env);
+    pass_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "compute"),
+        amount: 400,
+    });
+    pass_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "api"),
+        amount: 500,
+    });
+    let pass_res = h.client.verify_budgets_batch(&pass_reqs);
+    assert!(pass_res.all_passed);
+    assert_eq!(pass_res.error_code, 0);
+
+    // Partial failure reports exact index, budget_id, and deterministic error code.
+    let mut fail_reqs = Vec::new(&h.env);
+    fail_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "compute"),
+        amount: 400,
+    });
+    fail_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "api"),
+        amount: 600,
+    });
+    let fail_res = h.client.verify_budgets_batch(&fail_reqs);
+    assert!(!fail_res.all_passed);
+    assert_eq!(fail_res.failed_index, 1);
+    assert_eq!(fail_res.failed_budget_id, id(&h.env, "api"));
+    assert_eq!(fail_res.error_code, Error::BudgetExceeded.code());
+
+    // Cumulative lines against the same budget cannot exceed limit.
+    let mut dup_reqs = Vec::new(&h.env);
+    dup_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "api"),
+        amount: 300,
+    });
+    dup_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "api"),
+        amount: 300,
+    });
+    let dup_res = h.client.verify_budgets_batch(&dup_reqs);
+    assert!(!dup_res.all_passed);
+    assert_eq!(dup_res.failed_index, 1);
+    assert_eq!(dup_res.error_code, Error::BudgetExceeded.code());
+}
+
+#[test]
+fn check_period_rollover_before_during_and_after_expiry_591() {
+    let h = setup();
+    let start_at = 2_000u64;
+    let expires_at = start_at + 2 * DAY;
+
+    h.env.ledger().set_timestamp(1_000);
+    h.client.allocate_scheduled(
+        &h.owner,
+        &id(&h.env, "ops"),
+        &1_000,
+        &Period::Daily,
+        &false,
+        &start_at,
+        &expires_at,
+    );
+
+    // 1. Before period start: rejected as BudgetNotActive.
+    assert_eq!(
+        h.client.try_check_period_rollover(&id(&h.env, "ops")),
+        Err(Ok(Error::BudgetNotActive))
+    );
+
+    // 2. During first active period: no rollover, spent reflects consumption.
+    h.env.ledger().set_timestamp(start_at + 100);
+    h.client.consume(&h.owner, &id(&h.env, "ops"), &400);
+    let mid = h.client.check_period_rollover(&id(&h.env, "ops"));
+    assert!(!mid.rolled_over);
+    assert_eq!(mid.periods, 0);
+    assert_eq!(mid.spent, 400);
+    assert_eq!(mid.remaining, 600);
+
+    // 3. Past first period end (before hard expiry): deterministic rollover resets spent.
+    h.env.ledger().set_timestamp(start_at + DAY + 10);
+    let rolled = h.client.check_period_rollover(&id(&h.env, "ops"));
+    assert!(rolled.rolled_over);
+    assert_eq!(rolled.periods, 1);
+    assert_eq!(rolled.spent, 0);
+    assert_eq!(rolled.remaining, 1_000);
+
+    // 4. Past hard expiry: rejected with BudgetExpired.
+    h.env.ledger().set_timestamp(expires_at);
+    assert_eq!(
+        h.client.try_check_period_rollover(&id(&h.env, "ops")),
+        Err(Ok(Error::BudgetExpired))
+    );
 }

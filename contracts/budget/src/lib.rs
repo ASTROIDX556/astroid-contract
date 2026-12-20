@@ -276,6 +276,28 @@ pub struct WindowStatus {
     pub periods: u64,
 }
 
+/// Descriptor for one budget requirement in a multi-budget pre-check (Issue #590).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetCheckRequest {
+    pub budget_id: String,
+    pub amount: i128,
+}
+
+/// Structured outcome of [`BudgetContract::verify_budgets_batch`] (Issue #590).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchBudgetCheckResult {
+    /// `true` when every budget requirement passed validation.
+    pub all_passed: bool,
+    /// Zero-based index of the first failing requirement (`u32::MAX` when all pass).
+    pub failed_index: u32,
+    /// Budget identifier of the first failing requirement (empty when all pass).
+    pub failed_budget_id: String,
+    /// Deterministic [`Error`] wire code of the first failure (`0` when all pass).
+    pub error_code: u32,
+}
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
@@ -1262,6 +1284,114 @@ impl BudgetContract {
             return Err(Error::BudgetExpired);
         }
         Self::calculate_rollover(&budget, now)
+    }
+
+    /// Deterministic period rollover check (Issue #591).
+    ///
+    /// Verifies the current ledger timestamp against the budget's active period
+    /// start and expiry bounds:
+    /// - Rejects premature access before `window_start` with [`Error::BudgetNotActive`].
+    /// - Rejects expired budgets (`now >= expires_at`) with [`Error::BudgetExpired`].
+    /// - Automatically rolls over and persists lapsed recurring windows when
+    ///   `now >= window_start + duration`.
+    pub fn check_period_rollover(env: Env, budget_id: String) -> Result<WindowStatus, Error> {
+        let mut budget = Self::load(&env, &budget_id)?;
+        Self::require_not_archived(&budget)?;
+        let now = env.ledger().timestamp();
+        if now < budget.window_start {
+            return Err(Error::BudgetNotActive);
+        }
+        if budget.expires_at != 0 && now >= budget.expires_at {
+            return Err(Error::BudgetExpired);
+        }
+        let periods = Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
+        if periods > 0 {
+            Self::store(&env, &budget_id, &budget);
+        }
+        Self::window_status_of(&budget, periods)
+    }
+
+    /// Batch read-only verification helper for multi-budget pre-checks (Issue #590).
+    ///
+    /// Evaluates every [`BudgetCheckRequest`] in a single invocation without
+    /// mutating storage, accumulating repeated references to the same budget id
+    /// so split legs cannot exceed the effective ceiling. Returns a structured
+    /// [`BatchBudgetCheckResult`] naming the first failing budget and its
+    /// deterministic [`Error`] code, or `all_passed: true`.
+    pub fn verify_budgets_batch(
+        env: Env,
+        checks: Vec<BudgetCheckRequest>,
+    ) -> Result<BatchBudgetCheckResult, Error> {
+        if checks.len() > MAX_BATCH_TOKENS {
+            return Err(Error::InvalidInput);
+        }
+
+        let now = env.ledger().timestamp();
+        let mut seen_ids: Vec<String> = Vec::new(&env);
+        let mut seen_totals: Vec<i128> = Vec::new(&env);
+
+        for idx in 0..checks.len() {
+            let req = checks.get(idx).unwrap();
+            let check_res: Result<(), Error> = (|| {
+                require_non_empty(&req.budget_id)?;
+                require_positive_amount(req.amount)?;
+                let mut budget = Self::load(&env, &req.budget_id)?;
+                Self::require_active(&budget)?;
+                if now < budget.window_start {
+                    return Err(Error::BudgetNotActive);
+                }
+                if budget.expires_at != 0 && now >= budget.expires_at {
+                    return Err(Error::BudgetExpired);
+                }
+                Self::validate_window(&budget)?;
+                Self::window_transition(&env, &mut budget, &req.budget_id, false)?;
+
+                // Accumulate cumulative requested amount per budget_id within this batch.
+                let mut existing_pos: Option<u32> = None;
+                for j in 0..seen_ids.len() {
+                    if seen_ids.get(j).unwrap() == req.budget_id {
+                        existing_pos = Some(j);
+                        break;
+                    }
+                }
+                let cumulative = match existing_pos {
+                    Some(pos) => {
+                        let next = safe_add(seen_totals.get(pos).unwrap(), req.amount)?;
+                        seen_totals.set(pos, next);
+                        next
+                    }
+                    None => {
+                        seen_ids.push_back(req.budget_id.clone());
+                        seen_totals.push_back(req.amount);
+                        req.amount
+                    }
+                };
+
+                if !budget.allow_deficit {
+                    let rem = Self::effective_remaining(&budget)?;
+                    if cumulative > rem {
+                        return Err(Error::BudgetExceeded);
+                    }
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = check_res {
+                return Ok(BatchBudgetCheckResult {
+                    all_passed: false,
+                    failed_index: idx,
+                    failed_budget_id: req.budget_id,
+                    error_code: err.code(),
+                });
+            }
+        }
+
+        Ok(BatchBudgetCheckResult {
+            all_passed: true,
+            failed_index: u32::MAX,
+            failed_budget_id: String::from_str(&env, ""),
+            error_code: 0,
+        })
     }
 
     // --- internal helpers ---
