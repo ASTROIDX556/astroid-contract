@@ -125,7 +125,7 @@ fn budget_exhaustion_blocks_the_spend_with_a_deterministic_code() {
     assert_eq!(
         h.treasury
             .try_withdraw(&h.admin, &h.asset, &h.recipient, &1_000),
-        Err(Ok(Error::BUDGET_LIMIT_EXCEEDED))
+        Err(Ok(Error::BUDGET_TOTAL_EXCEEDED))
     );
     assert_eq!(h.treasury.holding(&h.asset).total_out, 0);
     assert_eq!(token_balance(&h, &h.recipient), 0);

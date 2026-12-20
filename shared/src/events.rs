@@ -348,6 +348,16 @@ pub enum ContractEvent {
     },
     /// A per-asset velocity ceiling was removed from a wallet.
     WalletVelocityLimitCleared { wallet_id: u64, asset: Address },
+    /// A transfer was blocked by a wallet's rolling spending velocity guardrail
+    /// (Issue #588).
+    WalletVelocityLimitExceeded {
+        wallet_id: u64,
+        asset: Address,
+        attempted_amount: i128,
+        current_spent: i128,
+        max_amount: i128,
+        window_seconds: u64,
+    },
     /// A per-wallet rate limit was set. A `window_seconds` of `0` reports that
     /// the limit was disabled and its usage cleared; a `0` cap means that
     /// dimension is unlimited.
@@ -458,6 +468,13 @@ pub enum ContractEvent {
     },
     /// A policy rejected a transfer.
     PolicyViolation { policy_id: String, reason: Symbol },
+    /// A policy rejected a transfer because its configured duration expired
+    /// (`checked_at >= expired_at`, Issue #587).
+    PolicyExpired {
+        policy_id: String,
+        expired_at: u64,
+        checked_at: u64,
+    },
     /// An escrow was created and funded: custody of the listed assets moved
     /// from the sender to the contract (Issue #292).
     EscrowCreated {
@@ -661,6 +678,26 @@ pub fn publish(env: &Env, event: ContractEvent) {
                 (wallet_id, asset),
             );
         }
+        ContractEvent::WalletVelocityLimitExceeded {
+            wallet_id,
+            asset,
+            attempted_amount,
+            current_spent,
+            max_amount,
+            window_seconds,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "WalletVelocityLimitExceeded"),),
+                (
+                    wallet_id,
+                    asset,
+                    attempted_amount,
+                    current_spent,
+                    max_amount,
+                    window_seconds,
+                ),
+            );
+        }
         ContractEvent::WalletRateLimitSet {
             wallet_id,
             max_volume,
@@ -762,6 +799,16 @@ pub fn publish(env: &Env, event: ContractEvent) {
         ContractEvent::PolicyViolation { policy_id, reason } => {
             env.events()
                 .publish((Symbol::new(env, "PolicyViolation"),), (policy_id, reason));
+        }
+        ContractEvent::PolicyExpired {
+            policy_id,
+            expired_at,
+            checked_at,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyExpired"),),
+                (policy_id, expired_at, checked_at),
+            );
         }
         ContractEvent::TreasuryFrozen { org } => {
             env.events()
@@ -1186,6 +1233,127 @@ pub fn proposal_executed(env: &Env, proposal_id: u64) {
     emit(env, topic::PROPOSAL, symbol_short!("executed"), proposal_id);
 }
 
+/// Topic action of the proposal lifecycle events (Issue #584).
+pub const PROPOSAL_LIFECYCLE: Symbol = symbol_short!("lifecycle");
+
+/// Lifecycle stage carried by [`ProposalLifecycle::stage`]: the proposal was
+/// created.
+pub const PROPOSAL_STAGE_CREATED: Symbol = symbol_short!("created");
+/// Lifecycle stage: a signer approved the proposal.
+pub const PROPOSAL_STAGE_APPROVED: Symbol = symbol_short!("approved");
+/// Lifecycle stage: the proposal was executed.
+pub const PROPOSAL_STAGE_EXECUTED: Symbol = symbol_short!("executed");
+
+/// Typed payload of the proposal lifecycle events (Issue #584).
+///
+/// One schema covers creation, approval and execution, so an indexer can
+/// follow a proposal through its whole life by decoding a single struct:
+///
+/// * `proposal_id` — the proposal, also published as the third topic;
+/// * `actor` — the proposer, approver or executor, by stage;
+/// * `stage` — one of [`PROPOSAL_STAGE_CREATED`], [`PROPOSAL_STAGE_APPROVED`]
+///   or [`PROPOSAL_STAGE_EXECUTED`];
+/// * `approval_weight` / `threshold` — the live tally and the weight it is
+///   measured against at that moment;
+/// * `executed` — the proposal's execution status after the transition.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProposalLifecycle {
+    pub proposal_id: u64,
+    pub actor: Address,
+    pub stage: Symbol,
+    pub approval_weight: u32,
+    pub threshold: u32,
+    pub executed: bool,
+}
+
+fn proposal_lifecycle(
+    env: &Env,
+    stage: Symbol,
+    proposal_id: u64,
+    actor: &Address,
+    approval_weight: u32,
+    threshold: u32,
+    executed: bool,
+) {
+    emit_for(
+        env,
+        topic::PROPOSAL,
+        PROPOSAL_LIFECYCLE,
+        proposal_id,
+        ProposalLifecycle {
+            proposal_id,
+            actor: actor.clone(),
+            stage,
+            approval_weight,
+            threshold,
+            executed,
+        },
+    );
+}
+
+/// `ProposalLifecycle` (created) — topic `("proposal", "lifecycle", id)`.
+/// Published alongside [`proposal_created`] once the proposal is stored;
+/// `approval_weight` already includes the proposer's own weight.
+pub fn proposal_lifecycle_created(
+    env: &Env,
+    proposal_id: u64,
+    proposer: &Address,
+    approval_weight: u32,
+    threshold: u32,
+) {
+    proposal_lifecycle(
+        env,
+        PROPOSAL_STAGE_CREATED,
+        proposal_id,
+        proposer,
+        approval_weight,
+        threshold,
+        false,
+    );
+}
+
+/// `ProposalLifecycle` (approved) — topic `("proposal", "lifecycle", id)`.
+/// Published alongside [`proposal_approved`] for every recorded approval.
+pub fn proposal_lifecycle_approved(
+    env: &Env,
+    proposal_id: u64,
+    approver: &Address,
+    approval_weight: u32,
+    threshold: u32,
+) {
+    proposal_lifecycle(
+        env,
+        PROPOSAL_STAGE_APPROVED,
+        proposal_id,
+        approver,
+        approval_weight,
+        threshold,
+        false,
+    );
+}
+
+/// `ProposalLifecycle` (executed) — topic `("proposal", "lifecycle", id)`.
+/// Published alongside [`proposal_executed`] once the proposal is marked
+/// executed; `executed` is always `true`.
+pub fn proposal_lifecycle_executed(
+    env: &Env,
+    proposal_id: u64,
+    executor: &Address,
+    approval_weight: u32,
+    threshold: u32,
+) {
+    proposal_lifecycle(
+        env,
+        PROPOSAL_STAGE_EXECUTED,
+        proposal_id,
+        executor,
+        approval_weight,
+        threshold,
+        true,
+    );
+}
+
 /// `BudgetExceeded` — topic `("budget", "exceeded")`.
 pub fn budget_exceeded(env: &Env, budget_id: &String, requested: i128, remaining: i128) {
     emit(
@@ -1217,6 +1385,44 @@ pub fn budget_exhausted(
         symbol_short!("exhausted"),
         (budget_id.clone(), token, spent, capacity),
     );
+}
+
+/// Utilization levels, in basis points of a budget's effective ceiling, at
+/// which [`budget_utilization_warning`] fires (Issue #440): 80% and 95%.
+/// Ordered ascending.
+pub const BUDGET_UTILIZATION_WARNING_BPS: [i128; 2] = [8_000, 9_500];
+
+/// Topic action of [`budget_utilization_warning`].
+pub const BUDGET_UTILIZATION_WARNING: Symbol = symbol_short!("warning");
+
+/// Typed payload of [`budget_utilization_warning`] (Issue #440).
+///
+/// * `budget_id` — the budget whose utilization crossed a warning level;
+/// * `threshold_bps` — the highest level in
+///   [`BUDGET_UTILIZATION_WARNING_BPS`] the spend crossed;
+/// * `spent` — the period's spend counter after the spend;
+/// * `ceiling` — the effective ceiling the level is measured against (base
+///   limit plus rollover credit, less any carried deficit);
+/// * `window_start` — start of the period the warning belongs to.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetUtilizationWarning {
+    pub budget_id: String,
+    pub threshold_bps: i128,
+    pub spent: i128,
+    pub ceiling: i128,
+    pub window_start: u64,
+}
+
+/// `BudgetUtilizationWarning` — topic `("budget", "warning")`, data
+/// [`BudgetUtilizationWarning`] (Issue #440).
+///
+/// Published by a *successful* spend whose new utilization reaches a level in
+/// [`BUDGET_UTILIZATION_WARNING_BPS`] that the period had not reached before,
+/// so an indexer or supervisor sees the budget approaching its ceiling before
+/// a spend is refused. Fires at most once per level per period.
+pub fn budget_utilization_warning(env: &Env, warning: BudgetUtilizationWarning) {
+    emit(env, topic::BUDGET, BUDGET_UTILIZATION_WARNING, warning);
 }
 
 /// `BudgetReplenished` — topic `("budget", "replenish")`.
@@ -1953,6 +2159,43 @@ pub fn wallet_velocity_limit_cleared(env: &Env, wallet_id: u64, asset: &Address)
         ContractEvent::WalletVelocityLimitCleared {
             wallet_id,
             asset: asset.clone(),
+        },
+    );
+}
+
+/// `WalletVelocityLimitExceeded` — canonical builder when a transfer breaches
+/// the rolling spending velocity guardrail (Issue #588).
+pub fn wallet_velocity_limit_exceeded(
+    env: &Env,
+    wallet_id: u64,
+    asset: &Address,
+    attempted_amount: i128,
+    current_spent: i128,
+    max_amount: i128,
+    window_seconds: u64,
+) {
+    publish(
+        env,
+        ContractEvent::WalletVelocityLimitExceeded {
+            wallet_id,
+            asset: asset.clone(),
+            attempted_amount,
+            current_spent,
+            max_amount,
+            window_seconds,
+        },
+    );
+}
+
+/// `PolicyExpired` — canonical builder when a time-bounded policy expires
+/// (`checked_at >= expired_at`, Issue #587).
+pub fn policy_expired(env: &Env, policy_id: &String, expired_at: u64, checked_at: u64) {
+    publish(
+        env,
+        ContractEvent::PolicyExpired {
+            policy_id: policy_id.clone(),
+            expired_at,
+            checked_at,
         },
     );
 }
