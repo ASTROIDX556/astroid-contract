@@ -1578,6 +1578,26 @@ fn an_absurd_window_saturates_instead_of_overflowing() {
     h.client.refund(&h.sender, &id);
 }
 
+#[test]
+fn test_checked_arithmetic_boundaries() {
+    let h = setup(10_000, 0);
+    let schedule = ReleaseSchedule {
+        release_type: ReleaseType::Linear,
+        start_time: 100,
+        cliff_time: 200,
+        end_time: 300,
+    };
+    let res = h.client.try_create_scheduled(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &one_asset(&h, 1_000),
+        &schedule,
+        &u64::MAX,
+        &String::from_str(&h.env, "overflow test"),
+    );
+    assert!(res.is_err());
+}
 // --- Time-lock validation on `release` (Issue #238, #332) ---
 
 #[test]
