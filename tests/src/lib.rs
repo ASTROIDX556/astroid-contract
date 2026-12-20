@@ -29,6 +29,8 @@ pub mod escrow_lifecycle;
 #[cfg(test)]
 pub mod gated_fund_flows;
 #[cfg(test)]
+pub mod guarded_value_paths;
+#[cfg(test)]
 pub mod interface_compliance;
 #[cfg(test)]
 pub mod multisig_integration;

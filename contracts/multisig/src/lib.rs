@@ -106,6 +106,22 @@ pub struct MultiSigContract;
 
 #[contractimpl]
 impl MultiSigContract {
+    /// Verify that a set of distinct authorized signers meets or exceeds the
+    /// configured organization weight threshold (Issue #592).
+    ///
+    /// Rejects duplicate signers ([`Error::AlreadySigned`]), non-member signers
+    /// ([`Error::NotASigner`]), and insufficient aggregate weight
+    /// ([`Error::QUORUM_NOT_MET`]).
+    pub fn verify_signer_weights(env: Env, approvals: Vec<Address>) -> Result<u32, Error> {
+        Self::require_not_locked(&env)?;
+        if approvals.len() > MAX_SIGNERS {
+            return Err(Error::InvalidInput);
+        }
+        let signers = Self::signers(&env)?;
+        let threshold = Self::threshold(&env)?;
+        quorum::validate_multisig_threshold(&env, &signers, &approvals, threshold)
+    }
+
     /// Initialize with an initial weighted signer set and a weight threshold.
     /// `threshold` must be within `[MIN_THRESHOLD, total_weight]` and the signer
     /// set within `MAX_SIGNERS`, with all weights positive and addresses unique.
@@ -544,6 +560,13 @@ impl MultiSigContract {
         // signer can satisfy it alone at creation time — announce that once,
         // with the same verified tally every later approval is measured against.
         let status = Self::quorum_status(env, id)?;
+        events::proposal_lifecycle_created(
+            env,
+            id,
+            proposer,
+            status.approval_weight,
+            status.threshold,
+        );
         if status.met {
             Self::mark_approved(env, id, &status)?;
             quorum::publish_threshold_met(env, symbol_short!("proposal"), id, &status);
@@ -599,6 +622,13 @@ impl MultiSigContract {
         // Standard shared event: `approvals` carries the aggregated signer
         // weight, which is what the threshold is measured in.
         events::proposal_approved(&env, proposal_id, &caller, proposal.approval_weight);
+        events::proposal_lifecycle_approved(
+            &env,
+            proposal_id,
+            &caller,
+            proposal.approval_weight,
+            status.threshold,
+        );
         // Threshold reached by this very approval: announce the quorum once,
         // carrying the tally that satisfied it. Later approvals past the
         // threshold stay quiet.
@@ -823,10 +853,18 @@ impl MultiSigContract {
             }
         }
 
+        let threshold = Self::threshold(&env)?;
         let mut weights: Vec<u32> = Vec::new(&env);
         for entry in approvals.iter() {
             let weight = Self::load_proposal(&env, entry.proposal_id)?.approval_weight;
             events::proposal_approved(&env, entry.proposal_id, &entry.signer, weight);
+            events::proposal_lifecycle_approved(
+                &env,
+                entry.proposal_id,
+                &entry.signer,
+                weight,
+                threshold,
+            );
             weights.push_back(weight);
         }
         events::proposal_batch_approved(&env, len, proposal_ids);
@@ -869,6 +907,13 @@ impl MultiSigContract {
             .set(&DataKey::Proposal(proposal_id), &proposal);
         Self::bump_proposal(&env, proposal_id);
         events::proposal_executed(&env, proposal_id);
+        events::proposal_lifecycle_executed(
+            &env,
+            proposal_id,
+            &caller,
+            proposal.approval_weight,
+            status.threshold,
+        );
         Ok(())
     }
 
