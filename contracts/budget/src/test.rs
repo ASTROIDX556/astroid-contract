@@ -5319,3 +5319,205 @@ fn check_period_rollover_before_during_and_after_expiry_591() {
         Err(Ok(Error::BudgetExpired))
     );
 }
+
+// --- Issue #583: shared expiry and spending-limit codes ---
+
+#[test]
+fn spending_past_the_limit_reports_the_shared_spending_limit_code_583() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::None, false);
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &900);
+
+    let result = h.client.verify_budgets_batch(&vec![
+        &h.env,
+        BudgetCheckRequest {
+            budget_id: id(&h.env, "eng"),
+            amount: 101,
+        },
+    ]);
+    assert!(!result.all_passed);
+    assert_eq!(result.failed_index, 0);
+    assert_eq!(result.error_code, Error::SpendingLimitExceeded.code());
+    assert_eq!(result.error_code, 40);
+}
+
+#[test]
+fn spending_from_an_expired_budget_reports_the_shared_expiry_code_583() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &2_000,
+    );
+    h.env.ledger().set_timestamp(2_000);
+
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
+    assert_eq!(res, Err(Ok(BudgetError::BudgetExpired)));
+    assert_eq!(
+        BudgetError::BudgetExpired.code(),
+        Error::BudgetExpired.code()
+    );
+
+    let result = h.client.verify_budgets_batch(&vec![
+        &h.env,
+        BudgetCheckRequest {
+            budget_id: id(&h.env, "eng"),
+            amount: 1,
+        },
+    ]);
+    assert_eq!(result.error_code, 44);
+}
+
+// --- Issue #439: rollover period validation ---
+
+#[test]
+fn enabling_rollover_on_a_one_shot_budget_reports_invalid_rollover_period_439() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::None, false);
+    assert_eq!(
+        h.client
+            .try_set_rollover_config(&h.owner, &id(&h.env, "eng"), &true, &5_000, &0),
+        Err(Ok(Error::InvalidRolloverPeriod))
+    );
+    assert_eq!(Error::InvalidRolloverPeriod.code(), 99);
+    assert!(!h.client.get(&id(&h.env, "eng")).rollover_enabled);
+
+    // Disabling rollover on a one-shot budget stays valid.
+    h.client
+        .set_rollover_config(&h.owner, &id(&h.env, "eng"), &false, &0, &0);
+}
+
+#[test]
+fn set_recurrence_rejects_rollover_without_a_recurring_period_439() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::Daily, false);
+    assert_eq!(
+        h.client.try_set_recurrence(
+            &h.owner,
+            &id(&h.env, "eng"),
+            &Period::None,
+            &0,
+            &true,
+            &0,
+            &0
+        ),
+        Err(Ok(Error::InvalidRolloverPeriod))
+    );
+    assert_eq!(h.client.get(&id(&h.env, "eng")).period, Period::Daily);
+}
+
+#[test]
+fn asset_rollover_on_a_non_resetting_limit_reports_invalid_rollover_period_439() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::Daily, false);
+    let token = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &id(&h.env, "eng"), &token, &500, &0);
+    assert_eq!(
+        h.client.try_set_asset_rollover_config(
+            &h.owner,
+            &id(&h.env, "eng"),
+            &token,
+            &true,
+            &5_000,
+            &0
+        ),
+        Err(Ok(Error::InvalidRolloverPeriod))
+    );
+
+    let windowed = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &id(&h.env, "eng"), &windowed, &500, &DAY);
+    h.client
+        .set_asset_rollover_config(&h.owner, &id(&h.env, "eng"), &windowed, &true, &5_000, &0);
+}
+
+// --- Issue #440: utilization warning events ---
+
+use astroid_shared::events::BudgetUtilizationWarning;
+
+fn utilization_warnings(env: &Env) -> std::vec::Vec<BudgetUtilizationWarning> {
+    budget_events(env, "warning")
+        .into_iter()
+        .map(|data| data.into_val(env))
+        .collect()
+}
+
+/// The warning published for the spend that left the period at `spent`, if any.
+fn warning_at(env: &Env, spent: i128) -> Option<BudgetUtilizationWarning> {
+    utilization_warnings(env)
+        .into_iter()
+        .find(|w| w.spent == spent)
+}
+
+#[test]
+fn utilization_warnings_fire_once_at_each_threshold_440() {
+    let h = setup();
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+
+    h.client.consume(&h.owner, &bid, &700);
+    assert_eq!(warning_at(&h.env, 700), None);
+
+    h.client.consume(&h.owner, &bid, &100);
+    let warning = warning_at(&h.env, 800).expect("80% warning");
+    assert_eq!(
+        warning,
+        BudgetUtilizationWarning {
+            budget_id: bid.clone(),
+            threshold_bps: 8_000,
+            spent: 800,
+            ceiling: 1_000,
+            window_start: 1_000,
+        }
+    );
+
+    h.client.consume(&h.owner, &bid, &100);
+    assert_eq!(warning_at(&h.env, 900), None);
+
+    h.client.consume(&h.owner, &bid, &60);
+    let warning = warning_at(&h.env, 960).expect("95% warning");
+    assert_eq!(warning.threshold_bps, 9_500);
+
+    h.client.consume(&h.owner, &bid, &40);
+    assert_eq!(warning_at(&h.env, 1_000), None);
+}
+
+#[test]
+fn a_spend_crossing_both_thresholds_reports_only_the_highest_440() {
+    let h = setup();
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+
+    h.client.consume(&h.owner, &bid, &950);
+    let warnings = utilization_warnings(&h.env);
+    let at_950: std::vec::Vec<_> = warnings.iter().filter(|w| w.spent == 950).collect();
+    assert_eq!(at_950.len(), 1);
+    assert_eq!(at_950[0].threshold_bps, 9_500);
+}
+
+#[test]
+fn utilization_warnings_do_not_repeat_within_a_period_and_rearm_after_rollover_440() {
+    let h = setup();
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+
+    h.client.consume(&h.owner, &bid, &850);
+    assert!(warning_at(&h.env, 850).is_some());
+
+    // A refund drops utilization below 80%; crossing it again in the same
+    // period must not announce the level a second time.
+    h.client.release(&h.owner, &bid, &200);
+    h.client.consume(&h.owner, &bid, &210);
+    assert_eq!(warning_at(&h.env, 860), None);
+
+    // The next period starts from zero, so the level fires again.
+    h.env.ledger().set_timestamp(1_000 + DAY);
+    h.client.consume(&h.owner, &bid, &800);
+    let warning = warning_at(&h.env, 800).expect("warning in the new period");
+    assert_eq!(warning.threshold_bps, 8_000);
+    assert_eq!(warning.window_start, 1_000 + DAY);
+}

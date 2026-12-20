@@ -560,6 +560,13 @@ impl MultiSigContract {
         // signer can satisfy it alone at creation time — announce that once,
         // with the same verified tally every later approval is measured against.
         let status = Self::quorum_status(env, id)?;
+        events::proposal_lifecycle_created(
+            env,
+            id,
+            proposer,
+            status.approval_weight,
+            status.threshold,
+        );
         if status.met {
             Self::mark_approved(env, id, &status)?;
             quorum::publish_threshold_met(env, symbol_short!("proposal"), id, &status);
@@ -615,6 +622,13 @@ impl MultiSigContract {
         // Standard shared event: `approvals` carries the aggregated signer
         // weight, which is what the threshold is measured in.
         events::proposal_approved(&env, proposal_id, &caller, proposal.approval_weight);
+        events::proposal_lifecycle_approved(
+            &env,
+            proposal_id,
+            &caller,
+            proposal.approval_weight,
+            status.threshold,
+        );
         // Threshold reached by this very approval: announce the quorum once,
         // carrying the tally that satisfied it. Later approvals past the
         // threshold stay quiet.
@@ -839,10 +853,18 @@ impl MultiSigContract {
             }
         }
 
+        let threshold = Self::threshold(&env)?;
         let mut weights: Vec<u32> = Vec::new(&env);
         for entry in approvals.iter() {
             let weight = Self::load_proposal(&env, entry.proposal_id)?.approval_weight;
             events::proposal_approved(&env, entry.proposal_id, &entry.signer, weight);
+            events::proposal_lifecycle_approved(
+                &env,
+                entry.proposal_id,
+                &entry.signer,
+                weight,
+                threshold,
+            );
             weights.push_back(weight);
         }
         events::proposal_batch_approved(&env, len, proposal_ids);
@@ -885,6 +907,13 @@ impl MultiSigContract {
             .set(&DataKey::Proposal(proposal_id), &proposal);
         Self::bump_proposal(&env, proposal_id);
         events::proposal_executed(&env, proposal_id);
+        events::proposal_lifecycle_executed(
+            &env,
+            proposal_id,
+            &caller,
+            proposal.approval_weight,
+            status.threshold,
+        );
         Ok(())
     }
 

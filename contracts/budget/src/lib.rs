@@ -112,7 +112,7 @@
 //! | Condition                                                   | Error                          | Code |
 //! |-------------------------------------------------------------|--------------------------------|------|
 //! | No budget exists for the id                                 | [`Error::BudgetNotFound`] (alias of `NotFound`) | 1 |
-//! | Spend would exceed the effective ceiling / per-asset limit  | [`Error::ExceededSpendLimit`] (alias of `BudgetExceeded`) | 40 |
+//! | Spend would exceed the effective ceiling / per-asset limit  | [`Error::SpendingLimitExceeded`] (alias of `BudgetExceeded`) | 40 |
 //! | Spend breaches a *recurring* window's limit (daily/weekly/monthly/custom, or a windowed per-asset allowance) | [`BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED`] | 97 |
 //! | Spend exhausts a *one-shot* (non-recurring) envelope        | [`BudgetError::BUDGET_TOTAL_EXCEEDED`] | 98 |
 //! | Budget window has closed (`now >= expires_at`)              | [`Error::BudgetExpired`]       | 44 |
@@ -122,6 +122,7 @@
 //! | Negative limit or rollover cap                              | [`Error::InvalidAmount`]       | 12 |
 //! | Limit below spent                                            | [`Error::InvalidInput`]        | 4  |
 //! | Invalid rollover configuration                               | [`Error::InvalidRolloverConfig`] | 47 |
+//! | Rollover enabled on a budget or per-asset limit that never recurs | [`Error::InvalidRolloverPeriod`] | 99 |
 //! | Checked arithmetic in a spend/fund/allocate path overflowed  | [`Error::BUDGET_OVERFLOW`]     | 48 |
 //! | Generic effective-ceiling breach (legacy code, kept published for consumers that decode it) | [`Error::BUDGET_LIMIT_EXCEEDED`] | 49 |
 //! | Rollover would settle more than `MAX_ROLLOVER_PERIODS`      | [`Error::BUDGET_ROLLOVER_EXCEEDED`] | 96 |
@@ -135,7 +136,7 @@ use astroid_shared::constants::{
     PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD,
 };
 use astroid_shared::errors::{BudgetError, Error};
-use astroid_shared::events::ContractEvent;
+use astroid_shared::events::{BudgetUtilizationWarning, ContractEvent};
 use astroid_shared::math::{
     calculate_budget_rollover, safe_add, safe_mul, safe_percentage, safe_sub,
 };
@@ -304,6 +305,9 @@ enum DataKey {
     Admin,
     Budget(String),
     AssetBudget(String, Address),
+    /// `(window_start, threshold_bps)` of the highest utilization warning
+    /// already published for a budget, so a level fires once per period.
+    UtilizationWarning(String),
 }
 #[contract]
 pub struct BudgetContract;
@@ -595,6 +599,9 @@ impl BudgetContract {
         if period == Period::Custom && period_seconds == 0 {
             return Err(Error::InvalidTimeWindow);
         }
+        if rollover_enabled && Self::window_of(period, period_seconds).is_none() {
+            return Err(Error::InvalidRolloverPeriod);
+        }
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_active(&budget)?;
         let now = env.ledger().timestamp();
@@ -667,6 +674,9 @@ impl BudgetContract {
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_active(&budget)?;
         Self::require_not_expired(&env, &budget)?;
+        if rollover_enabled && Self::window_of(budget.period, budget.period_seconds).is_none() {
+            return Err(Error::InvalidRolloverPeriod);
+        }
         // Settle pending transition if due
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
 
@@ -987,6 +997,9 @@ impl BudgetContract {
             .persistent()
             .get(&key)
             .ok_or(Error::AssetNotAuthorized)?;
+        if rollover_enabled && asset_budget.window_seconds == 0 {
+            return Err(Error::InvalidRolloverPeriod);
+        }
         Self::asset_window_transition(&env, &mut asset_budget, &budget_id, &token, true);
 
         asset_budget.rollover_enabled = rollover_enabled;
@@ -1370,7 +1383,7 @@ impl BudgetContract {
                 if !budget.allow_deficit {
                     let rem = Self::effective_remaining(&budget)?;
                     if cumulative > rem {
-                        return Err(Error::BudgetExceeded);
+                        return Err(Error::SpendingLimitExceeded);
                     }
                 }
                 Ok(())
@@ -1962,6 +1975,61 @@ impl BudgetContract {
         }
         Ok(())
     }
+    /// Publish [`events::budget_utilization_warning`] when a spend moved the
+    /// period's spend from below a level in
+    /// [`events::BUDGET_UTILIZATION_WARNING_BPS`] to at or above it. Only the
+    /// highest level crossed is announced. The level is recorded against the
+    /// period's `window_start`, so a release followed by another spend cannot
+    /// announce the same level twice in one period; storage is touched only
+    /// when a level is actually crossed.
+    fn warn_on_utilization(
+        env: &Env,
+        budget_id: &String,
+        budget: &Budget,
+        before: i128,
+        ceiling: i128,
+    ) {
+        if ceiling <= 0 {
+            return;
+        }
+        let mut crossed = 0i128;
+        for bps in events::BUDGET_UTILIZATION_WARNING_BPS {
+            let Ok(mark) = Self::percentage_of_limit(ceiling, bps) else {
+                return;
+            };
+            if before < mark && budget.spent >= mark {
+                crossed = bps;
+            }
+        }
+        if crossed == 0 {
+            return;
+        }
+        let key = DataKey::UtilizationWarning(budget_id.clone());
+        if let Some((window_start, level)) = env.storage().persistent().get::<_, (u64, i128)>(&key)
+        {
+            if window_start == budget.window_start && level >= crossed {
+                return;
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&key, &(budget.window_start, crossed));
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        events::budget_utilization_warning(
+            env,
+            BudgetUtilizationWarning {
+                budget_id: budget_id.clone(),
+                threshold_bps: crossed,
+                spent: budget.spent,
+                ceiling,
+                window_start: budget.window_start,
+            },
+        );
+    }
     fn bump(env: &Env, id: &String) {
         env.storage().persistent().extend_ttl(
             &DataKey::Budget(id.clone()),
@@ -2023,8 +2091,10 @@ impl BudgetInterface for BudgetContract {
             // With deficit allowed and no prior deficit, the first overspend is
             // permitted — it becomes the carried-forward deficit.
             if budget.allow_deficit && budget.deficit_amount == 0 {
+                let before = budget.spent;
                 budget.spent = new_spent;
                 Self::store(&env, &budget_id, &budget);
+                Self::warn_on_utilization(&env, &budget_id, &budget, before, capacity);
                 // Checked: a genuine i128 overflow surfaces as [`Error::Overflow`]
                 // instead of a panic; a negative result (deficit) is expected.
                 let remaining =
@@ -2049,11 +2119,13 @@ impl BudgetInterface for BudgetContract {
                 },
             );
         }
+        let before = budget.spent;
         budget.spent = new_spent;
         Self::store(&env, &budget_id, &budget);
         let remaining =
             safe_sub(ceiling, budget.spent).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         events::budget_consumed(&env, &budget_id, amount, remaining);
+        Self::warn_on_utilization(&env, &budget_id, &budget, before, ceiling);
         if remaining <= 0 {
             events::budget_exhausted(&env, &budget_id, None, budget.spent, ceiling);
         }
