@@ -1332,7 +1332,7 @@ const RETIRED_CODES: [u32; 0] = [];
 /// audit record: it is deliberately *not* derived from the enum, because a
 /// table derived from the thing it is meant to police cannot detect a
 /// renumbering.
-const EXPECTED_CODES: [(Error, u32); 83] = [
+const EXPECTED_CODES: [(Error, u32); 84] = [
     // --- Generic / lifecycle (1-6) ---
     (Error::NotFound, 1),
     (Error::AlreadyExists, 2),
@@ -1425,10 +1425,11 @@ const EXPECTED_CODES: [(Error, u32); 83] = [
     (Error::EmergencySweepUnauthorized, 89),
     // --- Escrow continuation (95-99) ---
     (Error::UnauthorizedCancellation, 95),
-    // --- Budget rollover and window/total limits (96-98) ---
+    // --- Budget rollover and window/total limits (96-99) ---
     (Error::BudgetRolloverExceeded, 96),
     (Error::BudgetDailyLimitExceeded, 97),
     (Error::BudgetTotalExceeded, 98),
+    (Error::InvalidRolloverPeriod, 99),
 ];
 
 #[test]
@@ -1525,6 +1526,54 @@ fn budget_rollover_exceeded_has_a_stable_named_code() {
         Error::BudgetRolloverExceeded
     );
     assert_ne!(Error::BudgetRolloverExceeded, Error::InvalidRolloverConfig);
+}
+
+#[test]
+fn budget_expiry_and_spending_limit_codes_are_wire_stable() {
+    // Issue #583: expired budgets and spending-limit breaches report fixed
+    // codes from the shared table, identical in both error enums.
+    assert_eq!(Error::BudgetExpired.code(), 44);
+    assert_eq!(Error::BudgetExpired.wire_name(), "BUDGET_EXPIRED");
+    assert_eq!(BudgetError::BudgetExpired.code(), 44);
+    assert_eq!(Error::SpendingLimitExceeded, Error::BudgetExceeded);
+    assert_eq!(Error::SpendingLimitExceeded.code(), 40);
+    assert_eq!(Error::SpendingLimitExceeded.wire_name(), "BUDGET_EXCEEDED");
+    assert_eq!(
+        BudgetError::SpendingLimitExceeded,
+        BudgetError::BudgetExceeded
+    );
+    assert_eq!(
+        Error::from(BudgetError::SpendingLimitExceeded),
+        Error::SpendingLimitExceeded
+    );
+    assert_ne!(Error::SpendingLimitExceeded, Error::BudgetExpired);
+}
+
+#[test]
+fn invalid_rollover_period_has_a_stable_named_code() {
+    // Issue #439: a rollover on a budget with no recurring period has its own
+    // code, distinct from a malformed rollover setting and from a rollover
+    // that settles too much at once.
+    assert_eq!(Error::InvalidRolloverPeriod.code(), 99);
+    assert_eq!(
+        Error::InvalidRolloverPeriod.wire_name(),
+        "INVALID_ROLLOVER_PERIOD"
+    );
+    assert_eq!(BudgetError::InvalidRolloverPeriod.code(), 99);
+    assert_eq!(
+        BudgetError::InvalidRolloverPeriod.wire_name(),
+        "INVALID_ROLLOVER_PERIOD"
+    );
+    assert_eq!(
+        BudgetError::from(Error::InvalidRolloverPeriod),
+        BudgetError::InvalidRolloverPeriod
+    );
+    assert_eq!(
+        Error::from(BudgetError::InvalidRolloverPeriod),
+        Error::InvalidRolloverPeriod
+    );
+    assert_ne!(Error::InvalidRolloverPeriod, Error::InvalidRolloverConfig);
+    assert_ne!(Error::InvalidRolloverPeriod, Error::BudgetRolloverExceeded);
 }
 
 #[test]
