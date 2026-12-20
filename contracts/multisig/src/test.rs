@@ -3159,3 +3159,53 @@ fn test_validate_multisig_threshold_quorum_not_met() {
     let res = validate_multisig_threshold(&env, &signers, &approvals, 5);
     assert_eq!(res, Err(Error::QuorumNotMet));
 }
+
+#[test]
+fn verify_signer_weights_entrypoint_pass_fail_and_duplicate_592() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, MultiSigContract);
+    let client = MultiSigContractClient::new(&env, &contract_id);
+
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    let signers = vec![
+        &env,
+        SignerWeight {
+            address: s1.clone(),
+            weight: 2,
+        },
+        SignerWeight {
+            address: s2.clone(),
+            weight: 3,
+        },
+    ];
+    client.initialize(&signers, &4);
+
+    // Pass: combined distinct signer weights (2 + 3 = 5 >= 4).
+    let ok_approvals = vec![&env, s1.clone(), s2.clone()];
+    assert_eq!(client.verify_signer_weights(&ok_approvals), 5);
+
+    // Fail: insufficient weight (3 < 4).
+    let low_approvals = vec![&env, s2.clone()];
+    assert_eq!(
+        client.try_verify_signer_weights(&low_approvals),
+        Err(Ok(Error::QuorumNotMet))
+    );
+
+    // Fail: duplicate signer cannot double-count weight (2 + 2 rejected).
+    let dup_approvals = vec![&env, s1.clone(), s1.clone()];
+    assert_eq!(
+        client.try_verify_signer_weights(&dup_approvals),
+        Err(Ok(Error::AlreadySigned))
+    );
+
+    // Fail: non-member signer rejected.
+    let bad_approvals = vec![&env, s2.clone(), outsider];
+    assert_eq!(
+        client.try_verify_signer_weights(&bad_approvals),
+        Err(Ok(Error::NotASigner))
+    );
+}

@@ -106,6 +106,22 @@ pub struct MultiSigContract;
 
 #[contractimpl]
 impl MultiSigContract {
+    /// Verify that a set of distinct authorized signers meets or exceeds the
+    /// configured organization weight threshold (Issue #592).
+    ///
+    /// Rejects duplicate signers ([`Error::AlreadySigned`]), non-member signers
+    /// ([`Error::NotASigner`]), and insufficient aggregate weight
+    /// ([`Error::QUORUM_NOT_MET`]).
+    pub fn verify_signer_weights(env: Env, approvals: Vec<Address>) -> Result<u32, Error> {
+        Self::require_not_locked(&env)?;
+        if approvals.len() > MAX_SIGNERS {
+            return Err(Error::InvalidInput);
+        }
+        let signers = Self::signers(&env)?;
+        let threshold = Self::threshold(&env)?;
+        quorum::validate_multisig_threshold(&env, &signers, &approvals, threshold)
+    }
+
     /// Initialize with an initial weighted signer set and a weight threshold.
     /// `threshold` must be within `[MIN_THRESHOLD, total_weight]` and the signer
     /// set within `MAX_SIGNERS`, with all weights positive and addresses unique.
