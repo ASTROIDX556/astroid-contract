@@ -29,6 +29,8 @@ pub mod escrow_lifecycle;
 #[cfg(test)]
 pub mod gated_fund_flows;
 #[cfg(test)]
+pub mod guarded_value_paths;
+#[cfg(test)]
 pub mod interface_compliance;
 #[cfg(test)]
 pub mod multisig_integration;
@@ -42,6 +44,8 @@ pub mod policy_test;
 pub mod policy_workflow;
 #[cfg(test)]
 pub mod proposal_integration;
+#[cfg(test)]
+pub mod proposal_policy_validation;
 #[cfg(test)]
 pub mod proposal_timelock;
 #[cfg(test)]
@@ -62,3 +66,5 @@ pub mod upgrade_validation;
 pub mod wallet_policy_violation_events;
 #[cfg(test)]
 pub mod wallet_registry_upgrade;
+#[cfg(test)]
+pub mod wallet_velocity_guardrail;
