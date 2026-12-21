@@ -5640,3 +5640,54 @@ fn zero_expiry_policy_never_expires() {
     p.check_transfer(&pid, &asset, &recipient, &100);
     p.check_transaction_pipeline(&pid, &asset, &recipient, &100);
 }
+
+#[test]
+fn unauthorized_caller_cannot_mutate_policy() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let intruder = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    assert!(p.try_set_enabled(&intruder, &pid, &false).is_err());
+    assert!(p
+        .try_set_allowance(&intruder, &pid, &asset, &999, &0)
+        .is_err());
+}
+
+#[test]
+fn policy_rejection_emits_standardized_violation_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    p.set_allowance(&owner, &pid, &asset, &100, &0);
+    let decision = p.evaluate_policy(
+        &pid,
+        &TransactionPayload {
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount: 200,
+        },
+    );
+    assert!(decision.reason().is_some());
+    assert_eq!(
+        p.try_check_transfer(&pid, &asset, &recipient, &200),
+        Err(Ok(Error::AllowanceExceeded))
+    );
+
+    let has_violation = env.events().all().iter().any(|(_, topics, _)| {
+        !topics.is_empty()
+            && (Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                == Some(soroban_sdk::symbol_short!("policy"))
+                || Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                    == Some(Symbol::new(&env, "PolicyViolation")))
+    });
+    assert!(has_violation, "PolicyViolation event must be emitted");
+}
