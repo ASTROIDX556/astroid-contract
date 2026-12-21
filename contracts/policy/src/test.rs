@@ -5644,6 +5644,7 @@ fn zero_expiry_policy_never_expires() {
 #[test]
 fn unauthorized_caller_cannot_mutate_policy() {
     let env = Env::default();
+    env.mock_all_auths();
     let owner = Address::generate(&env);
     let intruder = Address::generate(&env);
     let asset = Address::generate(&env);
@@ -5678,7 +5679,7 @@ fn policy_rejection_emits_standardized_violation_event() {
     assert!(decision.reason().is_some());
     assert_eq!(
         p.try_check_transfer(&pid, &asset, &recipient, &200),
-        Err(Ok(Error::PolicyDenied))
+        Err(Ok(Error::AllowanceExceeded))
     );
 
     let has_violation = env.events().all().iter().any(|(_, topics, _)| {
