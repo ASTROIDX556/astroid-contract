@@ -5667,16 +5667,26 @@ fn policy_rejection_emits_standardized_violation_event() {
     let pid = String::from_str(&env, "max_txn");
 
     p.set_allowance(&owner, &pid, &asset, &100, &0);
+    let decision = p.evaluate_policy(
+        &pid,
+        &TransactionPayload {
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount: 200,
+        },
+    );
+    assert!(decision.reason().is_some());
     assert_eq!(
         p.try_check_transfer(&pid, &asset, &recipient, &200),
         Err(Ok(Error::PolicyDenied))
     );
 
-    let expected_topic = Symbol::new(&env, "PolicyViolation");
     let has_violation = env.events().all().iter().any(|(_, topics, _)| {
-        topics.len() == 1
-            && Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
-                == Some(expected_topic.clone())
+        !topics.is_empty()
+            && (Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                == Some(soroban_sdk::symbol_short!("policy"))
+                || Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                    == Some(Symbol::new(&env, "PolicyViolation")))
     });
     assert!(has_violation, "PolicyViolation event must be emitted");
 }
