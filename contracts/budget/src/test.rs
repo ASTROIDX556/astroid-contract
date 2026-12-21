@@ -4,6 +4,7 @@ extern crate std;
 use crate::{AssetSpend, Budget, BudgetCheckRequest, BudgetContract, BudgetContractClient, Period};
 use astroid_shared::constants::MAX_BATCH_TOKENS;
 use astroid_shared::errors::{BudgetError, Error};
+use astroid_shared::events::BudgetUtilizationWarning;
 use astroid_shared::types::ResourceState;
 use soroban_sdk::testutils::Events;
 use soroban_sdk::testutils::{Address as _, Ledger};
@@ -5394,5 +5395,623 @@ fn set_limit_event_captures_exact_values() {
     assert!(
         values_match,
         "Event should capture exact old and new limit values"
+    );
+}
+
+// Tests restored after #699 removed them.
+
+#[test]
+fn verify_budgets_batch_empty_all_pass_and_partial_failure_590() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "compute"),
+        &1_000,
+        &Period::Daily,
+        &false,
+        &0,
+    );
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "api"),
+        &500,
+        &Period::Daily,
+        &false,
+        &0,
+    );
+
+    // Empty batch succeeds cleanly.
+    let empty_res = h.client.verify_budgets_batch(&Vec::new(&h.env));
+    assert!(empty_res.all_passed);
+    assert_eq!(empty_res.error_code, 0);
+
+    // Multi-budget batch where every line is within limit passes.
+    let mut pass_reqs = Vec::new(&h.env);
+    pass_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "compute"),
+        amount: 400,
+    });
+    pass_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "api"),
+        amount: 500,
+    });
+    let pass_res = h.client.verify_budgets_batch(&pass_reqs);
+    assert!(pass_res.all_passed);
+    assert_eq!(pass_res.error_code, 0);
+
+    // Partial failure reports exact index, budget_id, and deterministic error code.
+    let mut fail_reqs = Vec::new(&h.env);
+    fail_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "compute"),
+        amount: 400,
+    });
+    fail_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "api"),
+        amount: 600,
+    });
+    let fail_res = h.client.verify_budgets_batch(&fail_reqs);
+    assert!(!fail_res.all_passed);
+    assert_eq!(fail_res.failed_index, 1);
+    assert_eq!(fail_res.failed_budget_id, id(&h.env, "api"));
+    assert_eq!(fail_res.error_code, Error::BudgetExceeded.code());
+
+    // Cumulative lines against the same budget cannot exceed limit.
+    let mut dup_reqs = Vec::new(&h.env);
+    dup_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "api"),
+        amount: 300,
+    });
+    dup_reqs.push_back(BudgetCheckRequest {
+        budget_id: id(&h.env, "api"),
+        amount: 300,
+    });
+    let dup_res = h.client.verify_budgets_batch(&dup_reqs);
+    assert!(!dup_res.all_passed);
+    assert_eq!(dup_res.failed_index, 1);
+    assert_eq!(dup_res.error_code, Error::BudgetExceeded.code());
+}
+
+#[test]
+fn check_period_rollover_before_during_and_after_expiry_591() {
+    let h = setup();
+    let start_at = 2_000u64;
+    let expires_at = start_at + 2 * DAY;
+
+    h.env.ledger().set_timestamp(1_000);
+    h.client.allocate_scheduled(
+        &h.owner,
+        &id(&h.env, "ops"),
+        &1_000,
+        &Period::Daily,
+        &false,
+        &start_at,
+        &expires_at,
+    );
+
+    // 1. Before period start: rejected as BudgetNotActive.
+    assert_eq!(
+        h.client.try_check_period_rollover(&id(&h.env, "ops")),
+        Err(Ok(Error::BudgetNotActive))
+    );
+
+    // 2. During first active period: no rollover, spent reflects consumption.
+    h.env.ledger().set_timestamp(start_at + 100);
+    h.client.consume(&h.owner, &id(&h.env, "ops"), &400);
+    let mid = h.client.check_period_rollover(&id(&h.env, "ops"));
+    assert!(!mid.rolled_over);
+    assert_eq!(mid.periods, 0);
+    assert_eq!(mid.spent, 400);
+    assert_eq!(mid.remaining, 600);
+
+    // 3. Past first period end (before hard expiry): deterministic rollover resets spent.
+    h.env.ledger().set_timestamp(start_at + DAY + 10);
+    let rolled = h.client.check_period_rollover(&id(&h.env, "ops"));
+    assert!(rolled.rolled_over);
+    assert_eq!(rolled.periods, 1);
+    assert_eq!(rolled.spent, 0);
+    assert_eq!(rolled.remaining, 1_000);
+
+    // 4. Past hard expiry: rejected with BudgetExpired.
+    h.env.ledger().set_timestamp(expires_at);
+    assert_eq!(
+        h.client.try_check_period_rollover(&id(&h.env, "ops")),
+        Err(Ok(Error::BudgetExpired))
+    );
+}
+
+#[test]
+fn spending_past_the_limit_reports_the_shared_spending_limit_code_583() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::None, false);
+    h.client.consume(&h.owner, &id(&h.env, "eng"), &900);
+
+    let result = h.client.verify_budgets_batch(&vec![
+        &h.env,
+        BudgetCheckRequest {
+            budget_id: id(&h.env, "eng"),
+            amount: 101,
+        },
+    ]);
+    assert!(!result.all_passed);
+    assert_eq!(result.failed_index, 0);
+    assert_eq!(result.error_code, Error::SpendingLimitExceeded.code());
+    assert_eq!(result.error_code, 40);
+}
+
+#[test]
+fn spending_from_an_expired_budget_reports_the_shared_expiry_code_583() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &2_000,
+    );
+    h.env.ledger().set_timestamp(2_000);
+
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1);
+    assert_eq!(res, Err(Ok(BudgetError::BudgetExpired)));
+    assert_eq!(
+        BudgetError::BudgetExpired.code(),
+        Error::BudgetExpired.code()
+    );
+
+    let result = h.client.verify_budgets_batch(&vec![
+        &h.env,
+        BudgetCheckRequest {
+            budget_id: id(&h.env, "eng"),
+            amount: 1,
+        },
+    ]);
+    assert_eq!(result.error_code, 44);
+}
+
+#[test]
+fn enabling_rollover_on_a_one_shot_budget_reports_invalid_rollover_period_439() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::None, false);
+    assert_eq!(
+        h.client
+            .try_set_rollover_config(&h.owner, &id(&h.env, "eng"), &true, &5_000, &0),
+        Err(Ok(Error::InvalidRolloverPeriod))
+    );
+    assert_eq!(Error::InvalidRolloverPeriod.code(), 99);
+    assert!(!h.client.get(&id(&h.env, "eng")).rollover_enabled);
+
+    // Disabling rollover on a one-shot budget stays valid.
+    h.client
+        .set_rollover_config(&h.owner, &id(&h.env, "eng"), &false, &0, &0);
+}
+
+#[test]
+fn set_recurrence_rejects_rollover_without_a_recurring_period_439() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::Daily, false);
+    assert_eq!(
+        h.client.try_set_recurrence(
+            &h.owner,
+            &id(&h.env, "eng"),
+            &Period::None,
+            &0,
+            &true,
+            &0,
+            &0
+        ),
+        Err(Ok(Error::InvalidRolloverPeriod))
+    );
+    assert_eq!(h.client.get(&id(&h.env, "eng")).period, Period::Daily);
+}
+
+#[test]
+fn asset_rollover_on_a_non_resetting_limit_reports_invalid_rollover_period_439() {
+    let h = setup();
+    allocate(&h, "eng", 1_000, Period::Daily, false);
+    let token = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &id(&h.env, "eng"), &token, &500, &0);
+    assert_eq!(
+        h.client.try_set_asset_rollover_config(
+            &h.owner,
+            &id(&h.env, "eng"),
+            &token,
+            &true,
+            &5_000,
+            &0
+        ),
+        Err(Ok(Error::InvalidRolloverPeriod))
+    );
+
+    let windowed = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &id(&h.env, "eng"), &windowed, &500, &DAY);
+    h.client
+        .set_asset_rollover_config(&h.owner, &id(&h.env, "eng"), &windowed, &true, &5_000, &0);
+}
+
+fn utilization_warnings(env: &Env) -> std::vec::Vec<BudgetUtilizationWarning> {
+    budget_events(env, "warning")
+        .into_iter()
+        .map(|data| data.into_val(env))
+        .collect()
+}
+
+/// The warning published for the spend that left the period at `spent`, if any.
+fn warning_at(env: &Env, spent: i128) -> Option<BudgetUtilizationWarning> {
+    utilization_warnings(env)
+        .into_iter()
+        .find(|w| w.spent == spent)
+}
+
+#[test]
+fn utilization_warnings_fire_once_at_each_threshold_440() {
+    let h = setup();
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+
+    h.client.consume(&h.owner, &bid, &700);
+    assert_eq!(warning_at(&h.env, 700), None);
+
+    h.client.consume(&h.owner, &bid, &100);
+    let warning = warning_at(&h.env, 800).expect("80% warning");
+    assert_eq!(
+        warning,
+        BudgetUtilizationWarning {
+            budget_id: bid.clone(),
+            threshold_bps: 8_000,
+            spent: 800,
+            ceiling: 1_000,
+            window_start: 1_000,
+        }
+    );
+
+    h.client.consume(&h.owner, &bid, &100);
+    assert_eq!(warning_at(&h.env, 900), None);
+
+    h.client.consume(&h.owner, &bid, &60);
+    let warning = warning_at(&h.env, 960).expect("95% warning");
+    assert_eq!(warning.threshold_bps, 9_500);
+
+    h.client.consume(&h.owner, &bid, &40);
+    assert_eq!(warning_at(&h.env, 1_000), None);
+}
+
+#[test]
+fn a_spend_crossing_both_thresholds_reports_only_the_highest_440() {
+    let h = setup();
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+
+    h.client.consume(&h.owner, &bid, &950);
+    let warnings = utilization_warnings(&h.env);
+    let at_950: std::vec::Vec<_> = warnings.iter().filter(|w| w.spent == 950).collect();
+    assert_eq!(at_950.len(), 1);
+    assert_eq!(at_950[0].threshold_bps, 9_500);
+}
+
+#[test]
+fn utilization_warnings_do_not_repeat_within_a_period_and_rearm_after_rollover_440() {
+    let h = setup();
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+
+    h.client.consume(&h.owner, &bid, &850);
+    assert!(warning_at(&h.env, 850).is_some());
+
+    // A refund drops utilization below 80%; crossing it again in the same
+    // period must not announce the level a second time.
+    h.client.release(&h.owner, &bid, &200);
+    h.client.consume(&h.owner, &bid, &210);
+    assert_eq!(warning_at(&h.env, 860), None);
+
+    // The next period starts from zero, so the level fires again.
+    h.env.ledger().set_timestamp(1_000 + DAY);
+    h.client.consume(&h.owner, &bid, &800);
+    let warning = warning_at(&h.env, 800).expect("warning in the new period");
+    assert_eq!(warning.threshold_bps, 8_000);
+    assert_eq!(warning.window_start, 1_000 + DAY);
+}
+
+#[test]
+fn budget_overdraft_returns_deterministic_error() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1_500);
+    assert!(res.is_err());
+}
+
+#[test]
+fn period_rollover_helpers_resolve_durations_and_reject_malformed_custom_682() {
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::None, 0),
+        Ok(None)
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Daily, 0),
+        Ok(Some(DAY))
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Weekly, 0),
+        Ok(Some(WEEK))
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Monthly, 0),
+        Ok(Some(MONTH))
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Custom, 3_600),
+        Ok(Some(3_600))
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Custom, 0),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+    assert_eq!(
+        BudgetContract::compute_period_boundary(1_000, Period::Custom, 0),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+    assert_eq!(
+        BudgetContract::compute_period_boundary(1_000, Period::None, 0),
+        Ok(0)
+    );
+    assert_eq!(
+        BudgetContract::compute_period_boundary(1_000, Period::Daily, 0),
+        Ok(1_000 + DAY)
+    );
+    assert_eq!(
+        Error::BUDGET_PERIOD_INVALID.code(),
+        BudgetError::BUDGET_PERIOD_INVALID.code()
+    );
+    assert_eq!(Error::BUDGET_PERIOD_INVALID.code(), 46);
+}
+
+#[test]
+fn period_rollover_validation_exact_boundary_conditions_682() {
+    let start = 10_000u64;
+
+    // Premature timestamp before window_start is rejected.
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(start, Period::Daily, 0, start - 1),
+        Err(Error::BudgetNotActive)
+    );
+
+    // At exact start (inclusive): active, no rollover due.
+    let at_start =
+        BudgetContract::validate_period_rollover_boundaries(start, Period::Daily, 0, start)
+            .unwrap();
+    assert!(!at_start.rollover_due);
+    assert_eq!(at_start.periods_elapsed, 0);
+    assert_eq!(at_start.current_window_start, start);
+    assert_eq!(at_start.next_window_start, start);
+    assert_eq!(at_start.next_window_end, start + DAY);
+
+    // One second before boundary: still in current window.
+    let before_end = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::Daily,
+        0,
+        start + DAY - 1,
+    )
+    .unwrap();
+    assert!(!before_end.rollover_due);
+    assert_eq!(before_end.periods_elapsed, 0);
+    assert_eq!(before_end.next_window_start, start);
+    assert_eq!(before_end.next_window_end, start + DAY);
+
+    // Exact boundary (exclusive end): rollover is due for 1 period.
+    let at_end =
+        BudgetContract::validate_period_rollover_boundaries(start, Period::Daily, 0, start + DAY)
+            .unwrap();
+    assert!(at_end.rollover_due);
+    assert_eq!(at_end.periods_elapsed, 1);
+    assert_eq!(at_end.current_window_start, start);
+    assert_eq!(at_end.next_window_start, start + DAY);
+    assert_eq!(at_end.next_window_end, start + 2 * DAY);
+
+    // One second after boundary: still 1 period elapsed, anchored to boundary (no drift).
+    let after_end = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::Daily,
+        0,
+        start + DAY + 1,
+    )
+    .unwrap();
+    assert!(after_end.rollover_due);
+    assert_eq!(after_end.periods_elapsed, 1);
+    assert_eq!(after_end.next_window_start, start + DAY);
+    assert_eq!(after_end.next_window_end, start + 2 * DAY);
+
+    // Non-recurring budget never rolls over once active.
+    let one_shot = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::None,
+        0,
+        start + 9 * DAY,
+    )
+    .unwrap();
+    assert!(!one_shot.rollover_due);
+    assert_eq!(one_shot.periods_elapsed, 0);
+    assert_eq!(one_shot.next_window_end, 0);
+}
+
+#[test]
+fn period_rollover_validation_rejects_future_timestamp_overflows_682() {
+    // 1. Initial window end overflows u64 (`window_start + DAY > u64::MAX`).
+    let late_start = u64::MAX - 10;
+    assert_eq!(
+        BudgetContract::compute_period_boundary(late_start, Period::Daily, 0),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(
+            late_start,
+            Period::Daily,
+            0,
+            u64::MAX - 5
+        ),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+
+    // 2. Active window is representable, but rolling over into the next window
+    //    pushes `next_window_end` past `u64::MAX`.
+    let edge_start = u64::MAX - DAY;
+    assert_eq!(
+        BudgetContract::compute_period_boundary(edge_start, Period::Daily, 0),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(edge_start, Period::Daily, 0, u64::MAX),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+
+    // 3. Large custom interval whose initial boundary overflows u64.
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(
+            100,
+            Period::Custom,
+            u64::MAX - 50,
+            1_000
+        ),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+
+    // 4. Contract-level enforcement: a budget scheduled at `u64::MAX - DAY`
+    //    is valid before `u64::MAX`, and fails deterministically at `u64::MAX`
+    //    without corrupting stored state.
+    let h = setup();
+    let bid = id(&h.env, "overflow_edge");
+    h.client.allocate_scheduled(
+        &h.owner,
+        &bid,
+        &1_000,
+        &Period::Daily,
+        &true,
+        &edge_start,
+        &0,
+    );
+
+    // Valid at `edge_start` before the boundary.
+    h.env.ledger().set_timestamp(edge_start);
+    let ok_val = h.client.validate_period_rollover(&bid);
+    assert!(!ok_val.rollover_due);
+    assert_eq!(ok_val.next_window_end, u64::MAX);
+
+    // At `u64::MAX`, rolling over would produce an unrepresentable next window end.
+    h.env.ledger().set_timestamp(u64::MAX);
+    assert_eq!(
+        h.client.try_validate_period_rollover(&bid),
+        Err(Ok(Error::BUDGET_PERIOD_INVALID))
+    );
+    assert_eq!(
+        h.client.try_check_period_rollover(&bid),
+        Err(Ok(Error::BUDGET_PERIOD_INVALID))
+    );
+    assert_eq!(
+        h.client.try_sync_window(&bid),
+        Err(Ok(Error::BUDGET_PERIOD_INVALID))
+    );
+    // Storage remains untouched at `edge_start`.
+    assert_eq!(h.client.get(&bid).window_start, edge_start);
+}
+
+#[test]
+fn period_rollover_validation_handles_multi_period_skipping_scenarios_682() {
+    let start = 1_000u64;
+    let custom_window = 3_600u64;
+
+    // Multi-period skip landing mid-period (5 full periods + 123 seconds).
+    let mid_skip = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::Custom,
+        custom_window,
+        start + 5 * custom_window + 123,
+    )
+    .unwrap();
+    assert!(mid_skip.rollover_due);
+    assert_eq!(mid_skip.periods_elapsed, 5);
+    assert_eq!(mid_skip.next_window_start, start + 5 * custom_window);
+    assert_eq!(mid_skip.next_window_end, start + 6 * custom_window);
+
+    // Exact upper bound (`MAX_ROLLOVER_PERIODS`) succeeds deterministically.
+    let max_p = crate::MAX_ROLLOVER_PERIODS;
+    let at_max = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::Weekly,
+        0,
+        start + max_p * WEEK + 42,
+    )
+    .unwrap();
+    assert!(at_max.rollover_due);
+    assert_eq!(at_max.periods_elapsed, max_p);
+    assert_eq!(at_max.next_window_start, start + max_p * WEEK);
+    assert_eq!(at_max.next_window_end, start + (max_p + 1) * WEEK);
+
+    // One period beyond `MAX_ROLLOVER_PERIODS` is rejected with BUDGET_ROLLOVER_EXCEEDED.
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(
+            start,
+            Period::Weekly,
+            0,
+            start + (max_p + 1) * WEEK
+        ),
+        Err(Error::BUDGET_ROLLOVER_EXCEEDED)
+    );
+
+    // Far-future `u64::MAX` timestamp with normal start fails cleanly with BUDGET_ROLLOVER_EXCEEDED.
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(start, Period::Daily, 0, u64::MAX),
+        Err(Error::BUDGET_ROLLOVER_EXCEEDED)
+    );
+
+    // End-to-end contract verification: validate -> check_period_rollover -> consume.
+    let h = setup();
+    let bid = id(&h.env, "multi_skip");
+    h.client.allocate_with_rollover(
+        &h.owner,
+        &bid,
+        &1_000,
+        &Period::Daily,
+        &true,
+        &5_000, // 50% rollover
+        &2_000, // cap at 2_000
+        &(1_000 + 20 * DAY),
+    );
+    h.client.consume(&h.owner, &bid, &400);
+
+    // Skip 4 full days + 500 seconds.
+    h.env.ledger().set_timestamp(1_000 + 4 * DAY + 500);
+    let preview = h.client.validate_period_rollover(&bid);
+    assert!(preview.rollover_due);
+    assert_eq!(preview.periods_elapsed, 4);
+    assert_eq!(preview.next_window_start, 1_000 + 4 * DAY);
+    assert_eq!(preview.next_window_end, 1_000 + 5 * DAY);
+
+    // Read-only validation did not mutate storage.
+    assert_eq!(h.client.get(&bid).window_start, 1_000);
+    assert_eq!(h.client.get(&bid).spent, 400);
+
+    // Applying rollover settles all 4 periods deterministically:
+    // Day 1 unspent = 600 -> 50% = 300; 3 idle days * 500 = 1_500 -> total 1_800 (under 2_000 cap).
+    let status = h.client.check_period_rollover(&bid);
+    assert!(status.rolled_over);
+    assert_eq!(status.periods, 4);
+    assert_eq!(status.window_start, 1_000 + 4 * DAY);
+    assert_eq!(status.window_end, 1_000 + 5 * DAY);
+    assert_eq!(status.spent, 0);
+    assert_eq!(status.remaining, 2_800);
+
+    // At hard expiry, validate_period_rollover rejects with BudgetExpired.
+    h.env.ledger().set_timestamp(1_000 + 20 * DAY);
+    assert_eq!(
+        h.client.try_validate_period_rollover(&bid),
+        Err(Ok(Error::BudgetExpired))
     );
 }
