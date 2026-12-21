@@ -3351,3 +3351,67 @@ fn test_validate_multisig_threshold_duplicate_signer_rejected() {
     let res = validate_multisig_threshold(&env, &signers, &approvals, 1);
     assert_eq!(res, Err(Error::AlreadySigned));
 }
+
+#[test]
+fn readded_signer_old_approval_does_not_resurrect() {
+    let h = setup(&[1, 2, 2, 2], 4);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    assert_eq!(h.client.approve(&h.signers[1], &id), 3);
+
+    h.client.remove_signer(&h.signers[0], &h.signers[1]);
+    h.client.add_signer(&h.signers[0], &h.signers[1], &3);
+
+    // The pre-removal ballot is gone: 1 (proposer) is short of 4 even though
+    // the re-added signer now weighs 3.
+    assert_eq!(
+        h.client.try_execute(&h.signers[0], &id),
+        Err(Ok(Error::InsufficientWeight))
+    );
+    assert_eq!(h.client.approve(&h.signers[1], &id), 4);
+    h.client.execute(&h.signers[0], &id);
+    assert!(h.client.get_proposal(&id).executed);
+}
+
+#[test]
+fn readded_signer_old_rejection_does_not_block_voting() {
+    let h = setup(&[1, 2, 2, 2], 4);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    h.client.reject(&h.signers[1], &id);
+
+    h.client.remove_signer(&h.signers[0], &h.signers[1]);
+    h.client.add_signer(&h.signers[0], &h.signers[1], &2);
+
+    assert_eq!(h.client.approve(&h.signers[1], &id), 3);
+    assert_eq!(
+        h.client.try_approve(&h.signers[1], &id),
+        Err(Ok(Error::AlreadySigned))
+    );
+}
+
+#[test]
+fn signer_removal_keeps_votes_on_settled_proposals() {
+    let h = setup(&[2, 2, 2], 4);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    h.client.approve(&h.signers[1], &id);
+    h.client.execute(&h.signers[0], &id);
+
+    h.client.remove_signer(&h.signers[0], &h.signers[2]);
+    let p = h.client.get_proposal(&id);
+    assert!(p.executed);
+    assert_eq!(p.approval_weight, 4);
+}

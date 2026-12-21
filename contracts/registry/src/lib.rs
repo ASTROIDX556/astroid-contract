@@ -141,6 +141,11 @@ use soroban_sdk::{
 
 mod version;
 
+/// Strkey of the ed25519 account whose public key is 32 zero bytes.
+const ZERO_ACCOUNT_STRKEY: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+/// Strkey of the contract whose ID is 32 zero bytes.
+const ZERO_CONTRACT_STRKEY: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+
 /// How many of the most recently published `Organization` versions the registry
 /// scans when resolving an upgrade hash to the version that published it (see
 /// [`RegistryContract::plan_registry_upgrade`]).
@@ -507,6 +512,7 @@ impl RegistryContract {
         Self::check_frozen(&env)?;
         require_non_empty(&org)?;
         Self::require_admin(&env, &caller)?;
+        Self::require_non_zero(&env, &owner)?;
         let key = DataKey::Org(org.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -542,6 +548,7 @@ impl RegistryContract {
         if caller != current && !Self::is_admin(&env, &caller) {
             return Err(Error::Unauthorized);
         }
+        Self::require_non_zero(&env, &new_owner)?;
         env.storage().persistent().set(&key, &new_owner);
         Self::bump(&env, &key);
         astroid_shared::events::publish(
@@ -762,6 +769,7 @@ impl RegistryContract {
         Self::check_frozen(&env)?;
         caller.require_auth();
         let owner = Self::require_root_owner(&env, &caller, &org)?;
+        Self::require_non_zero(&env, &account)?;
         if account == owner {
             return Err(Error::InvalidInput);
         }
@@ -2331,7 +2339,19 @@ impl RegistryContract {
             return false;
         }
         strkey.copy_into_slice(&mut buf);
-        buf[0] == b'C'
+        buf[0] == b'C' && &buf[..] != ZERO_CONTRACT_STRKEY.as_bytes()
+    }
+
+    /// Reject the all-zero account and contract IDs, which no party controls:
+    /// recording one as an owner, delegate or module would strand whatever it
+    /// was meant to govern.
+    fn require_non_zero(env: &Env, address: &Address) -> Result<(), Error> {
+        for zero in [ZERO_ACCOUNT_STRKEY, ZERO_CONTRACT_STRKEY] {
+            if *address == Address::from_string(&String::from_str(env, zero)) {
+                return Err(Error::InvalidAddress);
+            }
+        }
+        Ok(())
     }
 
     /// Forget a module's version pin. Called from the two paths that replace or
