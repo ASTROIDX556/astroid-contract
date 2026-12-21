@@ -2670,12 +2670,21 @@ impl UpgradeableInterface for RegistryContract {
     /// registry that could not replace its own code during an incident would be
     /// the one contract nobody could repair.
     fn upgrade(env: Env, caller: Address, wasm_hash: soroban_sdk::BytesN<32>) -> Result<(), Error> {
-        // Gate 1: the recorded upgrade admin's signature or multi-admin/multisig
-        // signature, then the approval for this kind — the shared rule, resolved
-        // against this contract's own approval list for the reason given above.
+        // Gate 1: when a designated multisig governance contract is registered,
+        // only that multisig contract may invoke `upgrade` (Issue #589) — direct
+        // owner/admin invocation is rejected with `Error::UnauthorizedUpgrade`.
+        // Before a multisig is configured, fall back to the recorded upgrade admin.
         caller.require_auth();
         let authority = astroid_interfaces::upgrade::get_authority(&env)?;
-        if authority.admin != caller && !Self::is_admin(&env, &caller) {
+        if let Some(multisig) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Multisig)
+        {
+            if caller != multisig {
+                return Err(Error::UnauthorizedUpgrade);
+            }
+        } else if authority.admin != caller && !Self::is_admin(&env, &caller) {
             return Err(Error::Unauthorized);
         }
         ensure!(

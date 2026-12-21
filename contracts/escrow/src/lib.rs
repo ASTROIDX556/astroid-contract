@@ -218,11 +218,12 @@ pub fn calculate_vested_amount(
             if current_time >= schedule.end_time {
                 return Ok(amount);
             }
-            let total_duration = (schedule.end_time - schedule.start_time) as i128;
+            let total_duration =
+                checked_sub(schedule.end_time as i128, schedule.start_time as i128)?;
             if total_duration == 0 {
                 return Ok(amount);
             }
-            let elapsed = (current_time - schedule.start_time) as i128;
+            let elapsed = checked_sub(current_time as i128, schedule.start_time as i128)?;
             let vested = checked_div(checked_mul(amount, elapsed)?, total_duration)?;
             Ok(vested)
         }
@@ -1155,12 +1156,6 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_released(&env, id, &escrow.recipient, remaining);
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("released"),
-            (id, arbiter, release_amount),
-        );
         Ok(())
     }
 
@@ -1224,12 +1219,6 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_refunded(&env, id, &escrow.sender, remaining);
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("refunded"),
-            (id, caller),
-        );
         Ok(())
     }
 
@@ -1622,10 +1611,7 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_refunded(&env, id, &escrow.sender, remaining);
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("em_cancel")),
-            (id, caller),
-        );
+        events::escrow_emergency_cancelled(&env, id, &caller);
         Ok(())
     }
 

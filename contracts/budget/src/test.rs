@@ -1,7 +1,7 @@
 #![cfg(test)]
 extern crate std;
 
-use crate::{AssetSpend, Budget, BudgetContract, BudgetContractClient, Period};
+use crate::{AssetSpend, Budget, BudgetCheckRequest, BudgetContract, BudgetContractClient, Period};
 use astroid_shared::constants::MAX_BATCH_TOKENS;
 use astroid_shared::errors::{BudgetError, Error};
 use astroid_shared::types::ResourceState;

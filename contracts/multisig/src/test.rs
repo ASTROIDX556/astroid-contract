@@ -3159,3 +3159,195 @@ fn test_validate_multisig_threshold_quorum_not_met() {
     let res = validate_multisig_threshold(&env, &signers, &approvals, 5);
     assert_eq!(res, Err(Error::QuorumNotMet));
 }
+
+#[test]
+fn verify_signer_weights_entrypoint_pass_fail_and_duplicate_592() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, MultiSigContract);
+    let client = MultiSigContractClient::new(&env, &contract_id);
+
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    let signers = vec![
+        &env,
+        SignerWeight {
+            address: s1.clone(),
+            weight: 2,
+        },
+        SignerWeight {
+            address: s2.clone(),
+            weight: 3,
+        },
+    ];
+    client.initialize(&signers, &4);
+
+    // Pass: combined distinct signer weights (2 + 3 = 5 >= 4).
+    let ok_approvals = vec![&env, s1.clone(), s2.clone()];
+    assert_eq!(client.verify_signer_weights(&ok_approvals), 5);
+
+    // Fail: insufficient weight (3 < 4).
+    let low_approvals = vec![&env, s2.clone()];
+    assert_eq!(
+        client.try_verify_signer_weights(&low_approvals),
+        Err(Ok(Error::QuorumNotMet))
+    );
+
+    // Fail: duplicate signer cannot double-count weight (2 + 2 rejected).
+    let dup_approvals = vec![&env, s1.clone(), s1.clone()];
+    assert_eq!(
+        client.try_verify_signer_weights(&dup_approvals),
+        Err(Ok(Error::AlreadySigned))
+    );
+
+    // Fail: non-member signer rejected.
+    let bad_approvals = vec![&env, s2.clone(), outsider];
+    assert_eq!(
+        client.try_verify_signer_weights(&bad_approvals),
+        Err(Ok(Error::NotASigner))
+    );
+}
+
+// --- Issue #584: proposal lifecycle events ---
+
+use astroid_shared::events::{
+    ProposalLifecycle, PROPOSAL_STAGE_APPROVED, PROPOSAL_STAGE_CREATED, PROPOSAL_STAGE_EXECUTED,
+};
+
+/// Every `("proposal", "lifecycle", id)` payload for `proposal_id` currently
+/// in the event log.
+fn lifecycle_events(env: &Env, proposal_id: u64) -> std::vec::Vec<ProposalLifecycle> {
+    let category: Val = symbol_short!("proposal").into_val(env);
+    let action: Val = Symbol::new(env, "lifecycle").into_val(env);
+    env.events()
+        .all()
+        .iter()
+        .filter(|(_, topics, _)| {
+            topics.len() == 3 && topics.contains(category) && topics.contains(action)
+        })
+        .map(|(_, _, data)| ProposalLifecycle::try_from_val(env, &data).unwrap())
+        .filter(|e| e.proposal_id == proposal_id)
+        .collect()
+}
+
+fn lifecycle_stage(env: &Env, proposal_id: u64, stage: Symbol) -> Option<ProposalLifecycle> {
+    lifecycle_events(env, proposal_id)
+        .into_iter()
+        .find(|e| e.stage == stage)
+}
+
+#[test]
+fn proposal_creation_approval_and_execution_emit_lifecycle_events() {
+    let h = setup(&[1, 1, 1], 2);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    assert_eq!(
+        lifecycle_stage(&h.env, id, PROPOSAL_STAGE_CREATED),
+        Some(ProposalLifecycle {
+            proposal_id: id,
+            actor: h.signers[0].clone(),
+            stage: PROPOSAL_STAGE_CREATED,
+            approval_weight: 1,
+            threshold: 2,
+            executed: false,
+        })
+    );
+    assert_event(&h.env, symbol_short!("proposal"), symbol_short!("created"));
+
+    h.client.approve(&h.signers[1], &id);
+    assert_eq!(
+        lifecycle_stage(&h.env, id, PROPOSAL_STAGE_APPROVED),
+        Some(ProposalLifecycle {
+            proposal_id: id,
+            actor: h.signers[1].clone(),
+            stage: PROPOSAL_STAGE_APPROVED,
+            approval_weight: 2,
+            threshold: 2,
+            executed: false,
+        })
+    );
+
+    h.client.execute(&h.signers[2], &id);
+    assert_eq!(
+        lifecycle_stage(&h.env, id, PROPOSAL_STAGE_EXECUTED),
+        Some(ProposalLifecycle {
+            proposal_id: id,
+            actor: h.signers[2].clone(),
+            stage: PROPOSAL_STAGE_EXECUTED,
+            approval_weight: 2,
+            threshold: 2,
+            executed: true,
+        })
+    );
+    assert_event(&h.env, symbol_short!("proposal"), symbol_short!("executed"));
+}
+
+#[test]
+fn batch_approvals_emit_one_lifecycle_event_per_approval() {
+    let h = setup(&[1, 1, 1], 3);
+    let first = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    let second = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    h.client.approve_batch(&vec![
+        &h.env,
+        ba(&h.signers[1], first),
+        ba(&h.signers[1], second),
+    ]);
+    for id in [first, second] {
+        let approved =
+            lifecycle_stage(&h.env, id, PROPOSAL_STAGE_APPROVED).expect("approval lifecycle event");
+        assert_eq!(approved.actor, h.signers[1]);
+        assert_eq!(approved.approval_weight, 2);
+        assert_eq!(approved.threshold, 3);
+        assert!(!approved.executed);
+    }
+}
+
+#[test]
+fn a_failed_execution_emits_no_lifecycle_event() {
+    let h = setup(&[1, 1, 1], 3);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    assert_eq!(
+        h.client.try_execute(&h.signers[0], &id),
+        Err(Ok(Error::InsufficientWeight))
+    );
+    assert_eq!(lifecycle_stage(&h.env, id, PROPOSAL_STAGE_EXECUTED), None);
+}
+
+#[test]
+fn test_validate_multisig_threshold_duplicate_signer_rejected() {
+    let env = Env::default();
+    let s1 = Address::generate(&env);
+
+    let signers = vec![
+        &env,
+        SignerWeight {
+            address: s1.clone(),
+            weight: 1,
+        },
+    ];
+
+    let approvals = vec![&env, s1.clone(), s1.clone()];
+    let res = validate_multisig_threshold(&env, &signers, &approvals, 1);
+    assert_eq!(res, Err(Error::AlreadySigned));
+}

@@ -3619,24 +3619,27 @@ fn multi_admin_and_multisig_contract_upgrade_authorization() {
     let h1 = hash(&h.env, 201);
     let h2 = hash(&h.env, 202);
 
-    // Stranger attempting upgrade is rejected with Unauthorized at Gate 1
+    // While a multisig governance contract is configured, any non-multisig caller
+    // (stranger or direct admin) is rejected at Gate 1 with UnauthorizedUpgrade (#589).
     assert_eq!(
         h.member.try_upgrade(&stranger, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
-    // Admin2 is authorized at Gate 1; if hash is unapproved, rejected with Unauthorized
     assert_eq!(
         h.member.try_upgrade(&admin2, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
-    // Member approves Wasm hash for Organization
+    // Member approves Wasm hash for Organization via admin2
     h.member
         .add_approved_wasm(&admin2, &ModuleKind::Organization, &h1);
 
-    // Admin2 passes Gate 1 (auth and approval); fails at Gate 2 (NotFound in version map)
-    assert_eq!(h.member.try_upgrade(&admin2, &h1), Err(Ok(Error::NotFound)));
+    // Even with an approved hash, direct admin2 upgrade is rejected while multisig is set
+    assert_eq!(
+        h.member.try_upgrade(&admin2, &h1),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
 
     // Multisig passes Gate 1: if hash unapproved, Unauthorized
     assert_eq!(
@@ -3654,17 +3657,22 @@ fn multi_admin_and_multisig_contract_upgrade_authorization() {
         Err(Ok(Error::NotFound))
     );
 
-    // Removing admin2 revokes their upgrade authorization; fails at Gate 1 even for approved hash
+    // Removing admin2 keeps them rejected while multisig is still configured
     h.member.remove_admin(&h.admin, &admin2);
     assert_eq!(
         h.member.try_upgrade(&admin2, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
     // Removing multisig revokes multisig upgrade authorization
     h.member.remove_multisig(&h.admin);
     assert_eq!(
         h.member.try_upgrade(&multisig, &h2),
+        Err(Ok(Error::Unauthorized))
+    );
+    // And removed admin2 remains unauthorized even after multisig is removed
+    assert_eq!(
+        h.member.try_upgrade(&admin2, &h1),
         Err(Ok(Error::Unauthorized))
     );
 }
@@ -4432,4 +4440,47 @@ fn persistent_storage_ttl_is_extended_during_core_registry_reads() {
         org_ttl_after >= PERSISTENT_BUMP_AMOUNT,
         "expected org TTL >= {PERSISTENT_BUMP_AMOUNT}, got {org_ttl_after}"
     );
+}
+
+#[test]
+fn registry_upgrade_requires_registered_multisig_caller_589() {
+    let (env, client, admin) = setup();
+    let multisig = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let target_hash = hash(&env, 77);
+
+    // Configure upgrade authority and approve target wasm for Organization.
+    client.set_upgrade_authority(&admin, &admin, &client.address);
+    client.add_approved_wasm(&admin, &ModuleKind::Organization, &target_hash);
+
+    // Register designated multisig governance contract.
+    client.set_multisig(&admin, &multisig);
+    assert_eq!(client.get_multisig(), Some(multisig.clone()));
+
+    // Direct owner/admin invocation is rejected with UnauthorizedUpgrade.
+    assert_eq!(
+        client.try_upgrade(&admin, &target_hash),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
+
+    // Stranger invocation is also rejected with UnauthorizedUpgrade.
+    assert_eq!(
+        client.try_upgrade(&stranger, &target_hash),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
+
+    // Multisig caller passes Gate 1 (authorization) and proceeds to Gate 2
+    // (version map lookup -> NotFound when no Organization version is published yet,
+    // proving authorization succeeded for multisig).
+    assert_eq!(
+        client.try_upgrade(&multisig, &target_hash),
+        Err(Ok(Error::NotFound))
+    );
+}
+
+#[test]
+fn registry_double_initialization_rejected() {
+    let (_env, client, admin) = setup();
+    let res = client.try_initialize(&admin);
+    assert_eq!(res, Err(Ok(Error::AlreadyInitialized)));
 }
