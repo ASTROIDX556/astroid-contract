@@ -4484,3 +4484,77 @@ fn registry_double_initialization_rejected() {
     let res = client.try_initialize(&admin);
     assert_eq!(res, Err(Ok(Error::AlreadyInitialized)));
 }
+
+fn zero_account(env: &Env) -> Address {
+    Address::from_string(&String::from_str(
+        env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ))
+}
+
+fn zero_contract(env: &Env) -> Address {
+    Address::from_string(&String::from_str(
+        env,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+    ))
+}
+
+#[test]
+fn register_org_rejects_zero_owner() {
+    let (env, client, admin) = setup();
+    let org = String::from_str(&env, "acme");
+    for zero in [zero_account(&env), zero_contract(&env)] {
+        assert_eq!(
+            client.try_register_org(&admin, &org, &zero),
+            Err(Ok(Error::InvalidAddress))
+        );
+    }
+    assert_eq!(client.try_get_org_owner(&org), Err(Ok(Error::NotFound)));
+}
+
+#[test]
+fn set_org_owner_rejects_zero_owner() {
+    let (env, client, _admin, org, owner) = setup_org();
+    for zero in [zero_account(&env), zero_contract(&env)] {
+        assert_eq!(
+            client.try_set_org_owner(&owner, &org, &zero),
+            Err(Ok(Error::InvalidAddress))
+        );
+    }
+    assert_eq!(client.get_org_owner(&org), owner);
+}
+
+#[test]
+fn grant_role_rejects_zero_account() {
+    let (env, client, _admin, org, owner) = setup_org();
+    let zero = zero_account(&env);
+    assert_eq!(
+        client.try_grant_role(&owner, &org, &zero, &RegistryRole::PolicyManager),
+        Err(Ok(Error::InvalidAddress))
+    );
+    assert_eq!(client.get_role(&org, &zero), None);
+}
+
+#[test]
+fn register_module_rejects_zero_contract() {
+    let (env, client, _admin, org, owner) = setup_org();
+    assert_eq!(
+        client.try_register_module(&owner, &org, &ModuleKind::Policy, &zero_contract(&env)),
+        Err(Ok(Error::InvalidAddress))
+    );
+}
+
+#[test]
+fn register_org_rejects_duplicate_and_non_admin() {
+    let (env, client, admin, org, _owner) = setup_org();
+    let other = Address::generate(&env);
+    assert_eq!(
+        client.try_register_org(&admin, &org, &other),
+        Err(Ok(Error::AlreadyExists))
+    );
+    let org2 = String::from_str(&env, "other");
+    assert_eq!(
+        client.try_register_org(&other, &org2, &other),
+        Err(Ok(Error::Unauthorized))
+    );
+}

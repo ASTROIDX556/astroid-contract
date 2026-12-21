@@ -3468,3 +3468,66 @@ fn check_velocity_limit_blocks_rapid_spends_and_recovers_after_window() {
     h.client.transfer(&owner, &id, &recipient, &h.token, &150);
     assert_eq!(token_balance(&h, &recipient), 450);
 }
+
+mod policy_hook_failures {
+    use super::*;
+
+    /// Policy that never allows: it traps on `TRAP_AMOUNT` and otherwise
+    /// refuses with an error other than `PolicyDenied`.
+    #[contract]
+    pub struct FaultyPolicyContract;
+
+    const TRAP_AMOUNT: i128 = 13;
+
+    #[contractimpl]
+    impl FaultyPolicyContract {
+        pub fn check_transfer(
+            _env: Env,
+            _policy_id: String,
+            _asset: Address,
+            _recipient: Address,
+            amount: i128,
+        ) -> Result<(), Error> {
+            if amount == TRAP_AMOUNT {
+                panic!("policy trapped");
+            }
+            Err(Error::Unauthorized)
+        }
+    }
+
+    fn wired(h: &Harness) {
+        let policy = h.env.register_contract(None, FaultyPolicyContract);
+        h.client.set_policy(&h.admin, &policy);
+    }
+
+    #[test]
+    fn transfer_fails_closed_when_policy_call_traps() {
+        let h = setup();
+        wired(&h);
+        let (id, _owner, agent) = funded_agent_wallet(&h, 5_000);
+
+        let to = Address::generate(&h.env);
+        assert_eq!(
+            h.client
+                .try_transfer(&agent, &id, &to, &h.token, &TRAP_AMOUNT),
+            Err(Ok(Error::PolicyDenied))
+        );
+        assert_eq!(h.client.balance(&id, &h.token), 5_000);
+        assert_eq!(token_balance(&h, &to), 0);
+    }
+
+    #[test]
+    fn any_policy_contract_error_maps_to_policy_denied() {
+        let h = setup();
+        wired(&h);
+        let (id, _owner, agent) = funded_agent_wallet(&h, 5_000);
+
+        let to = Address::generate(&h.env);
+        assert_eq!(
+            h.client.try_transfer(&agent, &id, &to, &h.token, &10),
+            Err(Ok(Error::PolicyDenied))
+        );
+        assert_eq!(h.client.balance(&id, &h.token), 5_000);
+        assert_eq!(token_balance(&h, &to), 0);
+    }
+}

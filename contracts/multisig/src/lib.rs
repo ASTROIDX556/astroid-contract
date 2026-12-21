@@ -220,6 +220,7 @@ impl MultiSigContract {
         Self::validate_threshold(threshold, Self::to_weight(remaining_total)?)?;
         signers.remove(idx);
         env.storage().instance().set(&DataKey::Signers, &signers);
+        Self::clear_open_votes(&env, &signer)?;
         Self::bump_instance(&env);
         events::emit(
             &env,
@@ -1552,6 +1553,7 @@ impl MultiSigContract {
                 let idx = Self::index_of(&signers, signer)?;
                 signers.remove(idx);
                 env.storage().instance().set(&DataKey::Signers, &signers);
+                Self::clear_open_votes(env, signer)?;
                 events::emit(
                     env,
                     events::topic::SIGNER,
@@ -1668,6 +1670,42 @@ impl MultiSigContract {
             PERSISTENT_LIFETIME_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+    }
+
+    /// Drop `signer`'s approval and rejection flags on every proposal still
+    /// open for voting. Without this, a signer removed and later re-added would
+    /// have their old ballot counted again at their new weight, and a stale
+    /// rejection would lock them out with [`Error::AlreadySigned`]. Settled
+    /// proposals keep their flags as a record of how they were decided.
+    fn clear_open_votes(env: &Env, signer: &Address) -> Result<(), Error> {
+        let count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposalCount)
+            .ok_or(Error::NotInitialized)?;
+        let store = env.storage().persistent();
+        for id in 1..=count {
+            let akey = DataKey::Approval(id, signer.clone());
+            let rkey = DataKey::Rejection(id, signer.clone());
+            let (has_a, has_r) = (store.has(&akey), store.has(&rkey));
+            if !has_a && !has_r {
+                continue;
+            }
+            let open = store
+                .get::<_, MsProposal>(&DataKey::Proposal(id))
+                .map(|p| p.state.is_live() && !p.executed)
+                .unwrap_or(false);
+            if !open {
+                continue;
+            }
+            if has_a {
+                store.remove(&akey);
+            }
+            if has_r {
+                store.remove(&rkey);
+            }
+        }
+        Ok(())
     }
 
     /// Approvals are re-read when the proposal executes, so they must live at

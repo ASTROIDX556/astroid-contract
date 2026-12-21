@@ -51,6 +51,8 @@ pub mod proposal_timelock;
 #[cfg(test)]
 pub mod proposal_to_wallet_execution;
 #[cfg(test)]
+pub mod protocol_hardening;
+#[cfg(test)]
 pub mod registry_batch;
 #[cfg(test)]
 pub mod registry_upgrade;
