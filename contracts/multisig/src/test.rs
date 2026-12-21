@@ -3333,3 +3333,21 @@ fn a_failed_execution_emits_no_lifecycle_event() {
     );
     assert_eq!(lifecycle_stage(&h.env, id, PROPOSAL_STAGE_EXECUTED), None);
 }
+
+#[test]
+fn test_validate_multisig_threshold_duplicate_signer_rejected() {
+    let env = Env::default();
+    let s1 = Address::generate(&env);
+
+    let signers = vec![
+        &env,
+        SignerWeight {
+            address: s1.clone(),
+            weight: 1,
+        },
+    ];
+
+    let approvals = vec![&env, s1.clone(), s1.clone()];
+    let res = validate_multisig_threshold(&env, &signers, &approvals, 1);
+    assert_eq!(res, Err(Error::AlreadySigned));
+}
