@@ -788,6 +788,13 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
 
+    /// BUDGET_PERIOD_INVALID (Issue #682): named constant for a malformed or
+    /// unrepresentable budget rollover period (such as a zero-second custom
+    /// interval or a timestamp boundary overflow). Alias of
+    /// [`Error::InvalidTimeWindow`] (code 46).
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_PERIOD_INVALID: Error = Error::InvalidTimeWindow;
+
     /// PERIOD_NOT_ELAPSED (Issue #455): named constant when a periodic reset or rollover
     /// is attempted before the window has elapsed.
     #[allow(non_upper_case_globals)]
@@ -1049,6 +1056,12 @@ impl BudgetError {
     #[allow(non_upper_case_globals)]
     pub const INVALID_PERIOD: BudgetError = BudgetError::InvalidTimeWindow;
 
+    /// BUDGET_PERIOD_INVALID (Issue #682): named constant for a malformed or
+    /// unrepresentable budget rollover period. Mirrors
+    /// [`Error::BUDGET_PERIOD_INVALID`] (code 46).
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_PERIOD_INVALID: BudgetError = BudgetError::InvalidTimeWindow;
+
     /// PERIOD_NOT_ELAPSED (Issue #455): named constant when a periodic reset or rollover
     /// is attempted before the window has elapsed.
     #[allow(non_upper_case_globals)]
@@ -1245,6 +1258,7 @@ pub type AstroidError = Error;
 
 pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
 pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
+pub const BUDGET_PERIOD_INVALID: Error = Error::InvalidTimeWindow;
 pub const PERIOD_NOT_ELAPSED: Error = Error::TimelockNotExpired;
 pub const POLICY_DENIED: Error = Error::PolicyDenied;
 pub const UNAUTHORIZED_PRINCIPAL: Error = Error::Unauthorized;

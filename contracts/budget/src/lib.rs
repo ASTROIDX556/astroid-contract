@@ -138,7 +138,8 @@ use astroid_shared::constants::{
 use astroid_shared::errors::{BudgetError, Error};
 use astroid_shared::events::{BudgetUtilizationWarning, ContractEvent};
 use astroid_shared::math::{
-    calculate_budget_rollover, safe_add, safe_mul, safe_percentage, safe_sub,
+    calculate_budget_rollover, checked_add_u64, checked_div_u64, checked_mul_u64, checked_sub_u64,
+    safe_add, safe_mul, safe_percentage, safe_sub,
 };
 use astroid_shared::types::ResourceState;
 use astroid_shared::validation::{
@@ -275,6 +276,21 @@ pub struct WindowStatus {
     pub remaining: i128,
     pub rolled_over: bool,
     pub periods: u64,
+}
+
+/// Result of deterministic period rollover boundary validation (Issue #682).
+///
+/// Captures the current window anchor, the re-anchored next window bounds
+/// `[next_window_start, next_window_end)`, the number of whole periods elapsed,
+/// and whether a rollover transition is due at the evaluated ledger timestamp.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeriodRolloverValidation {
+    pub current_window_start: u64,
+    pub next_window_start: u64,
+    pub next_window_end: u64,
+    pub periods_elapsed: u64,
+    pub rollover_due: bool,
 }
 
 /// Descriptor for one budget requirement in a multi-budget pre-check (Issue #590).
@@ -1324,6 +1340,34 @@ impl BudgetContract {
         Self::window_status_of(&budget, periods)
     }
 
+    /// Read-only deterministic period rollover validation (Issue #682).
+    ///
+    /// Evaluates the stored budget against `env.ledger().timestamp()` using
+    /// checked `u64` arithmetic without mutating storage:
+    /// - Rejects expired budgets (`now >= expires_at`) with [`Error::BudgetExpired`].
+    /// - Rejects premature timestamps (`now < window_start`) with [`Error::BudgetNotActive`].
+    /// - Rejects malformed periods or unrepresentable future window bounds with
+    ///   [`Error::BUDGET_PERIOD_INVALID`].
+    /// - Rejects multi-period skips exceeding [`MAX_ROLLOVER_PERIODS`] with
+    ///   [`Error::BUDGET_ROLLOVER_EXCEEDED`].
+    pub fn validate_period_rollover(
+        env: Env,
+        budget_id: String,
+    ) -> Result<PeriodRolloverValidation, Error> {
+        let budget = Self::load(&env, &budget_id)?;
+        Self::validate_window(&budget)?;
+        let now = env.ledger().timestamp();
+        if budget.expires_at != 0 && now >= budget.expires_at {
+            return Err(Error::BudgetExpired);
+        }
+        Self::validate_period_rollover_boundaries(
+            budget.window_start,
+            budget.period,
+            budget.period_seconds,
+            now,
+        )
+    }
+
     /// Batch read-only verification helper for multi-budget pre-checks (Issue #590).
     ///
     /// Evaluates every [`BudgetCheckRequest`] in a single invocation without
@@ -1588,9 +1632,9 @@ impl BudgetContract {
                 is_due: false,
             });
         }
-        let elapsed = now.saturating_sub(budget.window_start);
+        let elapsed = checked_sub_u64(now, budget.window_start)?;
         // Whole periods to settle. `window` is non-zero, so this is >= 1.
-        let periods = (elapsed / window) as i128;
+        let periods = checked_div_u64(elapsed, window)? as i128;
         // Bounded catch-up (Issue #447). Refuse an unbounded gap with a
         // dedicated, deterministic code rather than walking an arbitrary number
         // of periods or silently clamping the accumulated allowance. Because
@@ -1682,10 +1726,7 @@ impl BudgetContract {
             Some(w) => w,
             None => return Ok(false),
         };
-        let end = budget
-            .window_start
-            .checked_add(window)
-            .ok_or(Error::Overflow)?;
+        let end = checked_add_u64(budget.window_start, window)?;
         Ok(now >= end)
     }
 
@@ -1722,13 +1763,11 @@ impl BudgetContract {
     /// either indicates corrupted state).
     fn validate_window(budget: &Budget) -> Result<(), Error> {
         if budget.spent < 0 || budget.limit < 0 || budget.rollover_credit < 0 {
-            return Err(Error::InvalidTimeWindow);
+            return Err(Error::BUDGET_PERIOD_INVALID);
         }
         if let Some(window) = Self::window_of(budget.period, budget.period_seconds) {
-            budget
-                .window_start
-                .checked_add(window)
-                .ok_or(Error::InvalidTimeWindow)?;
+            checked_add_u64(budget.window_start, window)
+                .map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
         }
         Ok(())
     }
@@ -1744,10 +1783,8 @@ impl BudgetContract {
     /// Build a [`WindowStatus`] for `budget` after `periods` rollovers.
     fn window_status_of(budget: &Budget, periods: u64) -> Result<WindowStatus, Error> {
         let window_end = match Self::window_of(budget.period, budget.period_seconds) {
-            Some(window) => budget
-                .window_start
-                .checked_add(window)
-                .ok_or(Error::InvalidTimeWindow)?,
+            Some(window) => checked_add_u64(budget.window_start, window)
+                .map_err(|_| Error::BUDGET_PERIOD_INVALID)?,
             None => 0,
         };
         Ok(WindowStatus {
@@ -1797,7 +1834,13 @@ impl BudgetContract {
         }
         let periods = outcome.periods as i128;
         let window = Self::window_of(budget.period, budget.period_seconds)
-            .ok_or(Error::InvalidTimeWindow)?;
+            .ok_or(Error::BUDGET_PERIOD_INVALID)?;
+        let advance =
+            checked_mul_u64(outcome.periods, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        let next_window_start = checked_add_u64(budget.window_start, advance)
+            .map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        let next_window_end =
+            checked_add_u64(next_window_start, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
         let capacity = safe_add(budget.limit, budget.rollover_credit)?;
         let spent = budget.spent;
         let went_into_deficit = budget.allow_deficit && spent > capacity;
@@ -1818,9 +1861,7 @@ impl BudgetContract {
         budget.spent = 0;
         // Re-anchor to the period boundary, not to `now`, so windows never
         // drift away from the schedule the budget was granted on.
-        budget.window_start = budget
-            .window_start
-            .saturating_add((periods as u64).saturating_mul(window));
+        budget.window_start = next_window_start;
         if publish {
             let action = if went_into_deficit {
                 symbol_short!("deficit")
@@ -1873,7 +1914,7 @@ impl BudgetContract {
                 periods as u64,
                 spent,
                 budget.window_start,
-                budget.window_start.saturating_add(window),
+                next_window_end,
             );
         }
         Ok(())
@@ -2054,6 +2095,124 @@ impl BudgetContract {
             PERSISTENT_LIFETIME_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure deterministic period rollover validation helpers (Issue #682).
+// ---------------------------------------------------------------------------
+impl BudgetContract {
+    /// Resolve the window length in seconds for a `(period, period_seconds)` pair.
+    ///
+    /// Returns `Ok(None)` for [`Period::None`] (one-shot budgets), `Ok(Some(secs))`
+    /// for valid recurring periods, and `Err(Error::BUDGET_PERIOD_INVALID)` when
+    /// [`Period::Custom`] has a zero-second interval.
+    pub fn resolve_period_duration(
+        period: Period,
+        period_seconds: u64,
+    ) -> Result<Option<u64>, Error> {
+        match period {
+            Period::None => Ok(None),
+            Period::Daily => Ok(Some(constants::SECONDS_PER_DAY)),
+            Period::Weekly => Ok(Some(constants::SECONDS_PER_WEEK)),
+            Period::Monthly => Ok(Some(constants::SECONDS_PER_MONTH)),
+            Period::Custom => {
+                if period_seconds == 0 {
+                    Err(Error::BUDGET_PERIOD_INVALID)
+                } else {
+                    Ok(Some(period_seconds))
+                }
+            }
+        }
+    }
+
+    /// Compute the exclusive upper boundary (`window_start + duration`) of a
+    /// budget period using checked `u64` arithmetic.
+    ///
+    /// Returns `Ok(0)` for non-recurring budgets ([`Period::None`]), and
+    /// `Err(Error::BUDGET_PERIOD_INVALID)` if the period is malformed or if
+    /// `window_start + duration` overflows `u64`.
+    pub fn compute_period_boundary(
+        window_start: u64,
+        period: Period,
+        period_seconds: u64,
+    ) -> Result<u64, Error> {
+        match Self::resolve_period_duration(period, period_seconds)? {
+            None => Ok(0),
+            Some(window) => {
+                checked_add_u64(window_start, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)
+            }
+        }
+    }
+
+    /// Deterministically validate period rollover boundaries for `(window_start,
+    /// period, period_seconds)` at ledger timestamp `now`.
+    ///
+    /// Rules enforced using [`astroid_shared::math`] checked `u64` arithmetic:
+    /// - Half-open windows `[window_start, window_start + duration)`: `now` equal
+    ///   to the window end belongs to the next period (`rollover_due == true`).
+    /// - Premature timestamps (`now < window_start`) fail with
+    ///   [`Error::BudgetNotActive`].
+    /// - Malformed periods (zero-second `Custom`) or any future boundary overflow
+    ///   (`window_start + duration`, `periods * duration`, `next_window_start`, or
+    ///   `next_window_end` overflowing `u64`) fail with
+    ///   [`Error::BUDGET_PERIOD_INVALID`].
+    /// - Multi-period skips exceeding [`MAX_ROLLOVER_PERIODS`] fail with
+    ///   [`Error::BUDGET_ROLLOVER_EXCEEDED`].
+    pub fn validate_period_rollover_boundaries(
+        window_start: u64,
+        period: Period,
+        period_seconds: u64,
+        now: u64,
+    ) -> Result<PeriodRolloverValidation, Error> {
+        let Some(window) = Self::resolve_period_duration(period, period_seconds)? else {
+            if now < window_start {
+                return Err(Error::BudgetNotActive);
+            }
+            return Ok(PeriodRolloverValidation {
+                current_window_start: window_start,
+                next_window_start: window_start,
+                next_window_end: 0,
+                periods_elapsed: 0,
+                rollover_due: false,
+            });
+        };
+
+        let window_end =
+            checked_add_u64(window_start, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        if now < window_start {
+            return Err(Error::BudgetNotActive);
+        }
+        if now < window_end {
+            return Ok(PeriodRolloverValidation {
+                current_window_start: window_start,
+                next_window_start: window_start,
+                next_window_end: window_end,
+                periods_elapsed: 0,
+                rollover_due: false,
+            });
+        }
+
+        let elapsed = checked_sub_u64(now, window_start)?;
+        let periods_elapsed = checked_div_u64(elapsed, window)?;
+        if periods_elapsed > MAX_ROLLOVER_PERIODS {
+            return Err(Error::BUDGET_ROLLOVER_EXCEEDED);
+        }
+
+        let advance =
+            checked_mul_u64(periods_elapsed, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        let next_window_start =
+            checked_add_u64(window_start, advance).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        let next_window_end =
+            checked_add_u64(next_window_start, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+
+        Ok(PeriodRolloverValidation {
+            current_window_start: window_start,
+            next_window_start,
+            next_window_end,
+            periods_elapsed,
+            rollover_due: true,
+        })
     }
 }
 // ---------------------------------------------------------------------------
