@@ -5646,11 +5646,14 @@ fn unauthorized_caller_cannot_mutate_policy() {
     let env = Env::default();
     let owner = Address::generate(&env);
     let intruder = Address::generate(&env);
+    let asset = Address::generate(&env);
     let p = setup(&env, &owner);
     let pid = String::from_str(&env, "max_txn");
 
     assert!(p.try_set_enabled(&intruder, &pid, &false).is_err());
-    assert!(p.try_set_max_tx_amount(&intruder, &pid, &999).is_err());
+    assert!(p
+        .try_set_allowance(&intruder, &pid, &asset, &999, &0)
+        .is_err());
 }
 
 #[test]
@@ -5663,7 +5666,7 @@ fn policy_rejection_emits_standardized_violation_event() {
     let p = setup(&env, &owner);
     let pid = String::from_str(&env, "max_txn");
 
-    p.set_max_tx_amount(&owner, &pid, &100);
+    p.set_allowance(&owner, &pid, &asset, &100, &0);
     assert_eq!(
         p.try_check_transfer(&pid, &asset, &recipient, &200),
         Err(Ok(Error::PolicyDenied))
