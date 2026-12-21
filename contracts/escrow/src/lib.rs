@@ -1623,10 +1623,7 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_refunded(&env, id, &escrow.sender, remaining);
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("em_cancel")),
-            (id, caller),
-        );
+        events::escrow_emergency_cancelled(&env, id, &caller);
         Ok(())
     }
 
