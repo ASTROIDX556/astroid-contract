@@ -5521,3 +5521,18 @@ fn utilization_warnings_do_not_repeat_within_a_period_and_rearm_after_rollover_4
     assert_eq!(warning.threshold_bps, 8_000);
     assert_eq!(warning.window_start, 1_000 + DAY);
 }
+
+#[test]
+fn budget_overdraft_returns_deterministic_error() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1_500);
+    assert!(res.is_err());
+}

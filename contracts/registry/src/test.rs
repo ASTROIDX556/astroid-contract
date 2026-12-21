@@ -4477,3 +4477,10 @@ fn registry_upgrade_requires_registered_multisig_caller_589() {
         Err(Ok(Error::NotFound))
     );
 }
+
+#[test]
+fn registry_double_initialization_rejected() {
+    let (_env, client, admin) = setup();
+    let res = client.try_initialize(&admin);
+    assert_eq!(res, Err(Ok(Error::AlreadyInitialized)));
+}

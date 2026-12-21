@@ -1250,3 +1250,6 @@ pub const POLICY_DENIED: Error = Error::PolicyDenied;
 pub const UNAUTHORIZED_PRINCIPAL: Error = Error::Unauthorized;
 pub const ESCROW_EXPIRED: Error = Error::EscrowExpired;
 pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
+pub const MULTISIG_THRESHOLD_NOT_MET: Error = Error::ThresholdNotMet;
+pub const MULTISIG_DUPLICATE_SIGNER: Error = Error::AlreadySigned;
+pub const REGISTRY_ALREADY_INITIALIZED: Error = Error::AlreadyInitialized;
