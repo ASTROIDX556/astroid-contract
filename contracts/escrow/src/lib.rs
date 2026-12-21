@@ -1156,12 +1156,6 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_released(&env, id, &escrow.recipient, remaining);
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("released"),
-            (id, arbiter, release_amount),
-        );
         Ok(())
     }
 
@@ -1225,12 +1219,6 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_refunded(&env, id, &escrow.sender, remaining);
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("refunded"),
-            (id, caller),
-        );
         Ok(())
     }
 
