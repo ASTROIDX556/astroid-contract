@@ -3358,7 +3358,7 @@ fn treasury_deposit_and_withdrawal_emit_standardized_events() {
     let has_treasury_event = events.iter().any(|(_, topics, _)| {
         topics.len() >= 2
             && Symbol::try_from_val(&h.env, &topics.get(0).unwrap()).ok()
-                == Some(symbol_short!("treasury"))
+                == Some(soroban_sdk::symbol_short!("treasury"))
     });
     assert!(
         has_treasury_event,
