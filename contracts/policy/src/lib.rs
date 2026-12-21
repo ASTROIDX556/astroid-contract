@@ -1024,8 +1024,9 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("registd"),
-            policy_id,
+            policy_id.clone(),
         );
+        events::policy_created(&env, &policy_id, &policy.owner);
         Ok(())
     }
 
@@ -1076,8 +1077,14 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("enabled"),
-            (policy_id, enabled, env.ledger().timestamp()),
+            (policy_id.clone(), enabled, env.ledger().timestamp()),
         );
+        let action_symbol = if enabled {
+            symbol_short!("enable")
+        } else {
+            symbol_short!("disable")
+        };
+        events::policy_modified(&env, &policy_id, action_symbol, &caller);
         Ok(())
     }
 
@@ -1099,8 +1106,9 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("stratgy"),
-            (policy_id, strategy as u32),
+            (policy_id.clone(), strategy as u32),
         );
+        events::policy_modified(&env, &policy_id, symbol_short!("stratgy"), &caller);
         Ok(())
     }
 
@@ -1149,8 +1157,9 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("timewin"),
-            (policy_id, start_time, end_time, window_days),
+            (policy_id.clone(), start_time, end_time, window_days),
         );
+        events::policy_modified(&env, &policy_id, symbol_short!("timewin"), &caller);
         Ok(())
     }
 
@@ -1858,6 +1867,7 @@ impl PolicyContract {
         // already due is neither lost nor deferred by the update.
         let now = env.ledger().timestamp();
         let mut allowance = Self::get_allowance(env.clone(), policy_id.clone(), asset.clone());
+        let old_limit = allowance.limit;
         if !env
             .storage()
             .persistent()
@@ -1883,8 +1893,9 @@ impl PolicyContract {
             env,
             events::topic::POLICY,
             symbol_short!("allow_set"),
-            (policy_id, asset, limit),
+            (policy_id.clone(), asset.clone(), limit),
         );
+        events::policy_threshold_updated(env, &policy_id, &asset, old_limit, limit, caller);
         Ok(())
     }
 
@@ -1905,7 +1916,15 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("allow_rem"),
-            (policy_id, asset),
+            (policy_id.clone(), asset.clone()),
+        );
+        // Record removal in structured event
+        events::policy_revoked(
+            &env,
+            &policy_id,
+            symbol_short!("allow"),
+            &String::from_str(&env, "allowance"),
+            &caller,
         );
         Ok(())
     }

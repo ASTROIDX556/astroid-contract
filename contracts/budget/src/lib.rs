@@ -765,6 +765,7 @@ impl BudgetContract {
         if new_limit < budget.spent {
             return Err(Error::InvalidInput);
         }
+        let old_limit = budget.limit;
         budget.limit = new_limit;
         Self::store(&env, &budget_id, &budget);
         events::budget_updated(
@@ -774,6 +775,7 @@ impl BudgetContract {
             new_limit,
             (budget_id.clone(), new_limit),
         );
+        events::budget_limit_adjusted(&env, &budget_id, old_limit, new_limit, &caller);
         Ok(())
     }
     /// Fund (top up) a budget: raise its per-period `limit` by `amount`.
@@ -790,6 +792,7 @@ impl BudgetContract {
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_not_archived(&budget)?;
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
+        let old_limit = budget.limit;
         budget.limit = safe_add(budget.limit, amount).map_err(|_| Error::BUDGET_OVERFLOW)?;
         Self::store(&env, &budget_id, &budget);
         events::budget_updated(
@@ -799,6 +802,7 @@ impl BudgetContract {
             amount,
             (budget_id.clone(), amount, budget.limit),
         );
+        events::budget_limit_adjusted(&env, &budget_id, old_limit, budget.limit, &caller);
         let available = Self::effective_remaining(&budget)
             .unwrap_or(i128::MAX)
             .max(0);

@@ -457,6 +457,14 @@ pub enum ContractEvent {
         action: Symbol,
         amount: i128,
     },
+    /// A budget's spending limit was adjusted (`set_limit` or `fund` operations).
+    /// Carries the old and new limits so external monitoring can track the change.
+    BudgetLimitAdjusted {
+        budget_id: String,
+        old_limit: i128,
+        new_limit: i128,
+        authorizer: Address,
+    },
     /// A budget period rolled over: unspent allowance carried into the next period
     /// (or reset when rollover is disabled). This is the canonical rollover event
     /// off-chain consumers should index for period-boundary tracking.
@@ -465,6 +473,29 @@ pub enum ContractEvent {
         periods_elapsed: u64,
         carry_over: i128,
         new_window_start: u64,
+    },
+    /// A policy was created with initial configuration.
+    PolicyCreated { policy_id: String, owner: Address },
+    /// A policy's rule or configuration was modified.
+    PolicyModified {
+        policy_id: String,
+        action: Symbol,
+        modified_by: Address,
+    },
+    /// A policy's rule or configuration item was removed.
+    PolicyRevoked {
+        policy_id: String,
+        item_type: Symbol,
+        item_id: String,
+        revoked_by: Address,
+    },
+    /// A policy's spending threshold or allowance was updated.
+    PolicyThresholdUpdated {
+        policy_id: String,
+        asset: Address,
+        old_limit: i128,
+        new_limit: i128,
+        updated_by: Address,
     },
     /// A policy rejected a transfer.
     PolicyViolation { policy_id: String, reason: Symbol },
@@ -785,6 +816,17 @@ pub fn publish(env: &Env, event: ContractEvent) {
                 (budget_id, action, amount),
             );
         }
+        ContractEvent::BudgetLimitAdjusted {
+            budget_id,
+            old_limit,
+            new_limit,
+            authorizer,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "BudgetLimitAdjusted"),),
+                (budget_id, old_limit, new_limit, authorizer),
+            );
+        }
         ContractEvent::BudgetRollover {
             budget_id,
             periods_elapsed,
@@ -794,6 +836,43 @@ pub fn publish(env: &Env, event: ContractEvent) {
             env.events().publish(
                 (Symbol::new(env, "BudgetRollover"),),
                 (budget_id, periods_elapsed, carry_over, new_window_start),
+            );
+        }
+        ContractEvent::PolicyCreated { policy_id, owner } => {
+            env.events()
+                .publish((Symbol::new(env, "PolicyCreated"),), (policy_id, owner));
+        }
+        ContractEvent::PolicyModified {
+            policy_id,
+            action,
+            modified_by,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyModified"),),
+                (policy_id, action, modified_by),
+            );
+        }
+        ContractEvent::PolicyRevoked {
+            policy_id,
+            item_type,
+            item_id,
+            revoked_by,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyRevoked"),),
+                (policy_id, item_type, item_id, revoked_by),
+            );
+        }
+        ContractEvent::PolicyThresholdUpdated {
+            policy_id,
+            asset,
+            old_limit,
+            new_limit,
+            updated_by,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyThresholdUpdated"),),
+                (policy_id, asset, old_limit, new_limit, updated_by),
             );
         }
         ContractEvent::PolicyViolation { policy_id, reason } => {
@@ -1453,6 +1532,69 @@ pub fn policy_violation(env: &Env, policy_id: &String, reason: Symbol) {
         topic::POLICY,
         symbol_short!("violation"),
         (policy_id.clone(), reason),
+    );
+}
+
+/// Emit a `PolicyCreated` event when a new policy is registered.
+pub fn policy_created(env: &Env, policy_id: &String, owner: &Address) {
+    publish(
+        env,
+        ContractEvent::PolicyCreated {
+            policy_id: policy_id.clone(),
+            owner: owner.clone(),
+        },
+    );
+}
+
+/// Emit a `PolicyModified` event when a policy configuration is changed.
+pub fn policy_modified(env: &Env, policy_id: &String, action: Symbol, modified_by: &Address) {
+    publish(
+        env,
+        ContractEvent::PolicyModified {
+            policy_id: policy_id.clone(),
+            action,
+            modified_by: modified_by.clone(),
+        },
+    );
+}
+
+/// Emit a `PolicyRevoked` event when a policy rule or configuration item is removed.
+pub fn policy_revoked(
+    env: &Env,
+    policy_id: &String,
+    item_type: Symbol,
+    item_id: &String,
+    revoked_by: &Address,
+) {
+    publish(
+        env,
+        ContractEvent::PolicyRevoked {
+            policy_id: policy_id.clone(),
+            item_type,
+            item_id: item_id.clone(),
+            revoked_by: revoked_by.clone(),
+        },
+    );
+}
+
+/// Emit a `PolicyThresholdUpdated` event when spending limits or allowances change.
+pub fn policy_threshold_updated(
+    env: &Env,
+    policy_id: &String,
+    asset: &Address,
+    old_limit: i128,
+    new_limit: i128,
+    updated_by: &Address,
+) {
+    publish(
+        env,
+        ContractEvent::PolicyThresholdUpdated {
+            policy_id: policy_id.clone(),
+            asset: asset.clone(),
+            old_limit,
+            new_limit,
+            updated_by: updated_by.clone(),
+        },
     );
 }
 
@@ -2263,6 +2405,29 @@ where
             budget_id: budget_id.clone(),
             action,
             amount,
+        },
+    );
+}
+
+/// Canonical `BudgetLimitAdjusted` builder for budget limit changes.
+///
+/// Emits a structured event whenever a budget's spending limit is modified
+/// (via `set_limit` or `fund`), capturing the old limit, new limit, and
+/// authorizer for external monitoring services and analytics listeners.
+pub fn budget_limit_adjusted(
+    env: &Env,
+    budget_id: &String,
+    old_limit: i128,
+    new_limit: i128,
+    authorizer: &Address,
+) {
+    publish(
+        env,
+        ContractEvent::BudgetLimitAdjusted {
+            budget_id: budget_id.clone(),
+            old_limit,
+            new_limit,
+            authorizer: authorizer.clone(),
         },
     );
 }
