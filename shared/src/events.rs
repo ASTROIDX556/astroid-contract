@@ -1065,6 +1065,17 @@ pub fn escrow_funds_refunded(env: &Env, escrow_id: u64, recipient: &Address, amo
     emit_refund(env, escrow_id, recipient, amount);
 }
 
+/// Published when an escrow is emergency-cancelled by an authorized caller.
+pub fn escrow_emergency_cancelled(env: &Env, escrow_id: u64, caller: &Address) {
+    emit_for(
+        env,
+        topic::ESCROW,
+        symbol_short!("em_cancel"),
+        escrow_id,
+        caller.clone(),
+    );
+}
+
 /// `EscrowExpired` — topic `("EscrowExpired",)`, data [`EscrowExpiration`].
 ///
 /// Published by `escrow::expire` when a keeper marks a timed-out escrow and by
