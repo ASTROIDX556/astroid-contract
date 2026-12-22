@@ -951,6 +951,24 @@ fn a_shortfall_is_never_carried_as_negative_credit() {
 }
 
 #[test]
+fn rollover_carries_unspent_balance_deterministically() {
+    // Issue #640: a fully unspent window carries its whole limit, a partly
+    // spent one carries only the remainder, and the result is the same on a
+    // repeat read at the same ledger time.
+    let h = setup();
+    allocate(&h, "idle", 1_000, Period::Weekly, true);
+    allocate(&h, "busy", 1_000, Period::Weekly, true);
+    h.client.consume(&h.owner, &id(&h.env, "busy"), &400);
+
+    h.env.ledger().set_timestamp(1_000 + WEEK);
+    assert_eq!(h.client.get(&id(&h.env, "idle")).rollover_credit, 0);
+    assert_eq!(h.client.remaining(&id(&h.env, "idle")), 2_000);
+    assert_eq!(h.client.remaining(&id(&h.env, "idle")), 2_000);
+    assert_eq!(h.client.remaining(&id(&h.env, "busy")), 1_600);
+    assert_eq!(h.client.remaining(&id(&h.env, "busy")), 1_600);
+}
+
+#[test]
 fn monthly_window_resets_on_its_boundary() {
     let h = setup();
     allocate(&h, "eng", 1_000, Period::Monthly, false);

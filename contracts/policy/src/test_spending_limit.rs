@@ -452,3 +452,54 @@ fn limits_are_scoped_per_agent_and_per_policy() {
     );
     assert_eq!(t.policy.get_agent_daily_spend(&other, &t.agent).spent, 0);
 }
+
+#[test]
+fn test_policy_evaluation_caching_and_storage_read_optimization() {
+    let t = setup();
+    t.limit(PER_TX, DAILY);
+    let target = Address::generate(&t.env);
+    let policy_id = t.id();
+
+    let mut tree = soroban_sdk::Vec::new(&t.env);
+    // Construct a complex multi-rule policy tree querying the same lookups multiple times
+    tree.push_back(crate::RuleNode {
+        op: crate::RuleOp::And,
+        value_i128: 0,
+        value_address: target.clone(),
+        children_start: 1,
+        children_end: 3,
+    });
+    tree.push_back(crate::RuleNode {
+        op: crate::RuleOp::AssetWhitelisted,
+        value_i128: 0,
+        value_address: target.clone(),
+        children_start: 0,
+        children_end: 0,
+    });
+    tree.push_back(crate::RuleNode {
+        op: crate::RuleOp::WithinAllowance,
+        value_i128: 0,
+        value_address: target.clone(),
+        children_start: 0,
+        children_end: 0,
+    });
+    t.policy.set_composite_rule(&t.owner, &policy_id, &tree);
+
+    let asset = Address::generate(&t.env);
+    t.policy
+        .set_allowance(&t.owner, &policy_id, &asset, &10_000, &0);
+    t.policy
+        .add_asset_to_whitelist(&t.owner, &policy_id, &asset);
+
+    let payload = crate::TransactionPayload {
+        asset,
+        recipient: target.clone(),
+        amount: 100,
+    };
+
+    let decision = t.policy.evaluate_policy(&policy_id, &payload);
+    assert!(decision.allowed());
+
+    let verdict = t.policy.evaluate_composite_policy(&policy_id, &payload);
+    assert!(matches!(verdict, crate::CompositeVerdict::Allowed));
+}

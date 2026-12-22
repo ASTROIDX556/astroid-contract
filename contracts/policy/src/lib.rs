@@ -357,6 +357,8 @@ struct RuleEvaluationContext {
     recipient_blacklisted: Option<bool>,
     merchant_blacklisted: Option<bool>,
     recipient_whitelisted: Option<bool>,
+    asset_whitelisted: Option<bool>,
+    allowance_permits: Option<bool>,
 }
 
 impl RuleEvaluationContext {
@@ -476,16 +478,25 @@ fn evaluate_node(
         RuleOp::RecipientWhitelisted => {
             leaf(context.recipient_whitelisted(env, policy_id, &payload.recipient))
         }
-        RuleOp::AssetWhitelisted => leaf(env.storage().persistent().has(&DataKey::AssetWhitelist(
-            policy_id.clone(),
-            payload.asset.clone(),
-        ))),
-        RuleOp::WithinAllowance => leaf(allowance_permits(
-            env,
-            policy_id,
-            &payload.asset,
-            payload.amount,
-        )?),
+        RuleOp::AssetWhitelisted => {
+            if let Some(listed) = context.asset_whitelisted {
+                return leaf(listed);
+            }
+            let listed = env.storage().persistent().has(&DataKey::AssetWhitelist(
+                policy_id.clone(),
+                payload.asset.clone(),
+            ));
+            context.asset_whitelisted = Some(listed);
+            leaf(listed)
+        }
+        RuleOp::WithinAllowance => {
+            if let Some(permits) = context.allowance_permits {
+                return leaf(permits);
+            }
+            let permits = allowance_permits(env, policy_id, &payload.asset, payload.amount)?;
+            context.allowance_permits = Some(permits);
+            leaf(permits)
+        }
         RuleOp::And | RuleOp::Or => {
             if node.children_start >= node.children_end {
                 return Err(Error::InvalidInput);
