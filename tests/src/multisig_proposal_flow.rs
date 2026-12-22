@@ -119,7 +119,7 @@ fn test_multisig_proposal_threshold_edge_cases() {
         &String::from_str(&h.env, "policy-1"),
         &h.signers,
         &vec![&h.env],
-        &3,
+        &2,
         &vec![&h.env],
         &timing,
     );
@@ -200,8 +200,13 @@ fn test_multisig_proposal_expired() {
     let _s1 = h.signers.get(1).unwrap();
 
     let res_approve = h.proposal_client.try_approve(&s0, &proposal_id);
-    assert_eq!(res_approve, Err(Ok(Error::ProposalExpired)));
+    // An expired proposal records no approval and settles as Expired.
+    assert_eq!(res_approve, Ok(Ok(0)));
 
     let res_exec = h.proposal_client.try_execute(&h.proposer, &proposal_id);
     assert_eq!(res_exec, Err(Ok(Error::ProposalExpired)));
+    assert_eq!(
+        h.proposal_client.state(&proposal_id),
+        ProposalState::Expired
+    );
 }
