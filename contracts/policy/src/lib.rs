@@ -151,6 +151,7 @@ use astroid_shared::math::{checked_add, checked_sub};
 use astroid_shared::types::AssetAmount;
 use astroid_shared::validation::{
     require_non_empty, require_non_negative_amount, require_positive_amount,
+    require_valid_policy_limit,
 };
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Map, String, Vec,
@@ -651,7 +652,9 @@ impl PolicyDenialReason {
             | PolicyDenialReason::CompositeRuleDenied
             | PolicyDenialReason::RuleStackDenied
             | PolicyDenialReason::OutsideTransferWindow => Error::PolicyDenied,
-            PolicyDenialReason::Expired => Error::PolicyExpired,
+            // Issue #764: the explicit named alias for an expired policy's
+            // refusal, wire-identical to `Error::PolicyExpired` (25).
+            PolicyDenialReason::Expired => Error::EXPIRED_POLICY,
             PolicyDenialReason::RecipientBlacklisted => Error::PolicyRecipientRestricted,
             PolicyDenialReason::MerchantBlacklisted => Error::PolicyMerchantBlocked,
             PolicyDenialReason::AssetNotWhitelisted => Error::AssetNotAuthorized,
@@ -989,11 +992,11 @@ impl PolicyContract {
     ) -> Result<(), Error> {
         owner.require_auth();
         require_non_empty(&policy_id)?;
-        // Issue #448: a negative transaction limit can never be satisfied, so
-        // reject it at creation time rather than storing a policy that denies
-        // every spend. Zero remains the documented "no per-tx cap" sentinel and
-        // is therefore deliberately accepted.
-        require_non_negative_amount(max_amount)?;
+        // Issue #448 / #764: a negative transaction limit can never be
+        // satisfied, so reject it at creation time rather than storing a
+        // policy that denies every spend. Zero remains the documented "no
+        // per-tx cap" sentinel and is therefore deliberately accepted.
+        require_valid_policy_limit(max_amount)?;
         if env
             .storage()
             .persistent()
@@ -1039,9 +1042,9 @@ impl PolicyContract {
         new_max: i128,
     ) -> Result<(), Error> {
         Self::require_policy_owner(&env, &caller, &policy_id)?;
-        // Issue #448: rotate through the same bound check as creation so a
-        // malformed limit cannot be smuggled in through an update.
-        require_non_negative_amount(new_max)?;
+        // Issue #448 / #764: rotate through the same bound check as creation
+        // so a malformed limit cannot be smuggled in through an update.
+        require_valid_policy_limit(new_max)?;
         let mut policy = Self::load(&env, &policy_id)?;
         policy.config_hash = new_hash;
         policy.max_amount = new_max;
@@ -1861,7 +1864,8 @@ impl PolicyContract {
         expires_at: u64,
     ) -> Result<(), Error> {
         Self::require_policy_owner(env, caller, &policy_id)?;
-        require_non_negative_amount(limit)?;
+        // Issue #764: a negative allowance limit can never be satisfied.
+        require_valid_policy_limit(limit)?;
         // Updating an allowance keeps existing spend so limits are enforced
         // cumulatively across updates. Settling first means a reset that is
         // already due is neither lost nor deferred by the update.
@@ -2003,7 +2007,8 @@ impl PolicyContract {
     ///
     /// `per_tx_limit` caps a single spend and `daily_limit` caps the agent's
     /// cumulative spend per UTC day; `0` disables either gate. Negative caps
-    /// are [`Error::InvalidAmount`]; a per-transaction cap above a non-zero
+    /// are [`Error::INVALID_POLICY_LIMIT`] (Issue #764, wire-identical to
+    /// [`Error::InvalidAmount`]); a per-transaction cap above a non-zero
     /// daily cap could never be used in full and is rejected as
     /// [`Error::InvalidInput`]. Spend already recorded today is kept, so
     /// tightening a limit mid-day takes effect against the real running total.
@@ -2016,8 +2021,8 @@ impl PolicyContract {
         daily_limit: i128,
     ) -> Result<(), Error> {
         Self::require_policy_owner(&env, &caller, &policy_id)?;
-        require_non_negative_amount(per_tx_limit)?;
-        require_non_negative_amount(daily_limit)?;
+        require_valid_policy_limit(per_tx_limit)?;
+        require_valid_policy_limit(daily_limit)?;
         if per_tx_limit > 0 && daily_limit > 0 && per_tx_limit > daily_limit {
             return Err(Error::InvalidInput);
         }

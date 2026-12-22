@@ -5954,3 +5954,106 @@ fn policy_rejection_emits_standardized_violation_event() {
     });
     assert!(has_violation, "PolicyViolation event must be emitted");
 }
+
+// --- Issue #764: deterministic error codes and robust validation ---
+
+#[test]
+fn register_policy_rejects_a_negative_max_amount_with_invalid_policy_limit() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &id);
+    client.initialize();
+
+    let res = client.try_register_policy(
+        &owner,
+        &String::from_str(&env, "negative_limit"),
+        &BytesN::from_array(&env, &[1; 32]),
+        &-1,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+    // `INVALID_POLICY_LIMIT` is a named, wire-identical alias of
+    // `InvalidAmount` (12) — both tables decode the same code.
+    assert_eq!(res, Err(Ok(Error::InvalidAmount)));
+    assert_eq!(res, Err(Ok(Error::INVALID_POLICY_LIMIT)));
+}
+
+#[test]
+fn rotate_policy_rejects_a_negative_max_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    let res = p.try_rotate_policy(&owner, &pid, &BytesN::from_array(&env, &[7; 32]), &-5);
+    assert_eq!(res, Err(Ok(Error::INVALID_POLICY_LIMIT)));
+}
+
+#[test]
+fn set_allowance_rejects_a_negative_limit() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+    let asset = Address::generate(&env);
+
+    let res = p.try_set_allowance(&owner, &pid, &asset, &-100, &0);
+    assert_eq!(res, Err(Ok(Error::INVALID_POLICY_LIMIT)));
+}
+
+#[test]
+fn set_agent_spend_limit_rejects_negative_per_tx_and_daily_caps() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+    let agent = Address::generate(&env);
+
+    assert_eq!(
+        p.try_set_agent_spend_limit(&owner, &pid, &agent, &-1, &0),
+        Err(Ok(Error::INVALID_POLICY_LIMIT))
+    );
+    assert_eq!(
+        p.try_set_agent_spend_limit(&owner, &pid, &agent, &0, &-1),
+        Err(Ok(Error::INVALID_POLICY_LIMIT))
+    );
+}
+
+#[test]
+fn check_transfer_against_an_expired_policy_reports_expired_policy() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &id);
+    client.initialize();
+    let pid = String::from_str(&env, "expiring");
+    // Register a policy that already expired at `env.ledger().timestamp()`.
+    let now = env.ledger().timestamp();
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[9; 32]),
+        &1_000,
+        &None,
+        &None,
+        &(now + 1),
+        &None,
+    );
+    env.ledger().set_timestamp(now + 2);
+
+    let res = client.try_check_transfer(&pid, &asset, &recipient, &10);
+    // `EXPIRED_POLICY` is a named, wire-identical alias of `PolicyExpired`
+    // (25) — both tables decode the same code.
+    assert_eq!(res, Err(Ok(Error::PolicyExpired)));
+    assert_eq!(res, Err(Ok(Error::EXPIRED_POLICY)));
+}
