@@ -4671,3 +4671,98 @@ mod cleanup_expired_milestones_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #610: standardized error handling for escrow release conditions.
+// Issue #617: explicit ledger-timestamp validation in `claim` and `refund`.
+//
+// Both ask for deterministic, domain-specific errors (not generic codes) on
+// premature release, expired-window release, and double-release/refund, with
+// unit coverage simulating ledger-timestamp progression. The rest of this
+// file already exercises that surface extensively (e.g.
+// `refund_one_second_before_expiry_is_rejected`,
+// `refund_after_expiry_returns_funds_to_the_depositor`,
+// `timelock_cliff_rejects_early_withdraw_and_claims_post_maturity`,
+// `double_refund_is_rejected_without_a_second_payout`,
+// `release_after_refund_is_rejected`); these tests pin each issue's literal
+// acceptance criteria in one place and name the exact shared-error constants
+// the issues ask for.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expired_window_release_reports_the_standardized_expiry_error() {
+    // #610: "calling release after escrow expiration" must fail with the
+    // dedicated `EscrowExpired` / `ESCROW_EXPIRED` code.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE);
+    assert_eq!(
+        h.client.try_release(&h.arbiter, &id, &5_000),
+        Err(Ok(Error::EscrowExpired))
+    );
+    assert_eq!(Error::EscrowExpired, astroid_shared::errors::ESCROW_EXPIRED);
+    assert_eq!(Error::EscrowExpired as u32, 80);
+}
+
+#[test]
+fn double_release_is_rejected_with_an_explicit_state_error() {
+    // #610: "double-release attempts" must fail deterministically rather than
+    // silently moving funds twice.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE - 1);
+    h.client.release(&h.arbiter, &id, &5_000);
+    assert_eq!(
+        h.client.try_release(&h.arbiter, &id, &1),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+#[test]
+fn claim_entrypoint_validates_the_ledger_timestamp_before_and_after_maturity() {
+    // #617 acceptance criterion: "Add explicit ledger timestamp validation in
+    // `claim` ... within `contracts/escrow/src/lib.rs`", with coverage
+    // "simulating time progression via ledger bumps to verify successful
+    // claims after maturity and rejected claims before maturity."
+    let h = setup(10_000, 0);
+    let unlock_time = START + 1_000;
+    let id = h.client.create_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &one_asset(&h, 10_000),
+        &unlock_time,
+        &String::from_str(&h.env, "issue-617 claim"),
+    );
+
+    at(&h, unlock_time - 1);
+    assert_eq!(
+        h.client.try_claim(&h.recipient, &id),
+        Err(Ok(astroid_shared::errors::ESCROW_NOT_READY))
+    );
+
+    at(&h, unlock_time);
+    assert_eq!(h.client.claim(&h.recipient, &id), 10_000);
+    assert_eq!(h.client.get(&id).state, EscrowState::Released);
+}
+
+#[test]
+fn refund_entrypoint_validates_the_ledger_timestamp_before_and_after_expiry() {
+    // #617 acceptance criterion: "Add explicit ledger timestamp validation in
+    // `claim` and `refund` entrypoints", exercised here against `refund`.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE - 1);
+    assert_eq!(
+        h.client.try_refund(&h.sender, &id),
+        Err(Ok(astroid_shared::errors::ESCROW_NOT_READY))
+    );
+
+    at(&h, DEADLINE + 1);
+    h.client.refund(&h.sender, &id);
+    assert_eq!(h.client.get(&id).state, EscrowState::Refunded);
+    assert_eq!(balances(&h), (5_000, 0, 0));
+}
