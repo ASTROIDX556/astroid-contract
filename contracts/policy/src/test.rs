@@ -5680,6 +5680,29 @@ fn zero_expiry_policy_never_expires() {
 }
 
 #[test]
+fn policy_override_updates_emit_standardized_policy_events() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    p.set_allowance(&owner, &pid, &asset, &250, &0);
+    p.set_enabled(&owner, &pid, &false);
+
+    let has_policy_topic = env.events().all().iter().any(|(_, topics, _)| {
+        topics.len() >= 2
+            && Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                == Some(soroban_sdk::symbol_short!("policy"))
+    });
+    assert!(
+        has_policy_topic,
+        "policy override must emit standardized event"
+    );
+}
+
+#[test]
 fn policy_denial_emits_standardized_event_with_reason() {
     let env = Env::default();
     env.mock_all_auths();

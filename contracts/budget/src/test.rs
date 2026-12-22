@@ -5794,6 +5794,26 @@ fn budget_overdraft_returns_deterministic_error() {
 }
 
 #[test]
+fn budget_period_rollover_and_allocation_error_codes() {
+    let h = setup();
+    let bad_alloc = h.client.try_allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &0,
+        &Period::Weekly,
+        &false,
+        &0,
+    );
+    assert_eq!(bad_alloc, Err(Ok(Error::InvalidAmount)));
+
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+    h.client.consume(&h.owner, &bid, &400);
+    h.env.ledger().set_timestamp(1_000 + DAY);
+    assert_eq!(h.client.remaining(&bid), 1_000);
+}
+
+#[test]
 fn budget_overdraft_attempt_rejected_at_limit_boundary() {
     let h = setup();
     h.client.allocate(

@@ -4589,6 +4589,24 @@ fn milestone_release_emits_standard_settlement_event() {
 }
 
 #[test]
+fn escrow_release_timeout_validation_enforces_window() {
+    let h = setup(10_000, 0);
+    let id1 = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+    let id2 = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+
+    // Before deadline: release succeeds.
+    h.env.ledger().with_mut(|l| l.timestamp = START + 50);
+    assert!(h.client.try_release(&h.arbiter, &id1, &5_000).is_ok());
+
+    // At/after deadline: release on funded escrow is rejected with EscrowExpired.
+    h.env.ledger().with_mut(|l| l.timestamp = START + 100);
+    assert_eq!(
+        h.client.try_release(&h.arbiter, &id2, &5_000),
+        Err(Ok(Error::EscrowExpired))
+    );
+}
+
+#[test]
 fn escrow_expiry_boundary_blocks_release_and_allows_refund_event() {
     use astroid_shared::events::ESCROW_FUNDS_REFUNDED;
     let h = setup(5_000, 0);
