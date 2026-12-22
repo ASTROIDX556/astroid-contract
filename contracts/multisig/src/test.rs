@@ -3415,3 +3415,44 @@ fn signer_removal_keeps_votes_on_settled_proposals() {
     assert!(p.executed);
     assert_eq!(p.approval_weight, 4);
 }
+
+/// Issue #725: the emergency lock must stop every signer-set/threshold
+/// mutation, not just proposal creation/approval/execution. Before this fix,
+/// `add_signer`, `remove_signer`, `set_threshold` and `finalize_threshold`
+/// were reachable while the lock was engaged.
+#[test]
+fn emergency_lock_blocks_signer_and_threshold_mutations() {
+    let h = setup(&[1, 1, 1], 2);
+    h.client.set_emergency_lock(&h.signers[0], &true);
+    assert!(h.client.is_locked());
+
+    let new_signer = Address::generate(&h.env);
+    assert_eq!(
+        h.client.try_add_signer(&h.signers[0], &new_signer, &1),
+        Err(Ok(Error::EmergencyLock))
+    );
+    assert_eq!(
+        h.client.try_remove_signer(&h.signers[0], &h.signers[2]),
+        Err(Ok(Error::EmergencyLock))
+    );
+    assert_eq!(
+        h.client.try_set_threshold(&h.signers[0], &3),
+        Err(Ok(Error::EmergencyLock))
+    );
+
+    // Unlock, propose a threshold change, re-lock before it can finalize.
+    h.client.set_emergency_lock(&h.signers[0], &false);
+    h.client.set_threshold(&h.signers[0], &3);
+    h.client.set_emergency_lock(&h.signers[0], &true);
+    assert_eq!(
+        h.client.try_finalize_threshold(&h.signers[0]),
+        Err(Ok(Error::EmergencyLock))
+    );
+
+    // Every mutation succeeds again once the lock is released.
+    h.client.set_emergency_lock(&h.signers[0], &false);
+    h.client.add_signer(&h.signers[0], &new_signer, &1);
+    assert_eq!(h.client.get_signers().len(), 4);
+    h.client.remove_signer(&h.signers[0], &new_signer);
+    assert_eq!(h.client.get_signers().len(), 3);
+}
