@@ -179,6 +179,44 @@ fn standard_policy_violation_event_emitted() {
     assert_event(&env, "PolicyViolation");
 }
 
+/// Issue #621: a policy violation on `check_transfer` must also publish the
+/// richer [`astroid_shared::events::PolicyViolationDetail`] event, naming the
+/// violated rule's sub-reason alongside the exact asset, recipient and amount
+/// that were attempted, so an off-chain indexer or dashboard gets immediate,
+/// structured visibility into why the transaction was blocked.
+#[test]
+fn policy_violation_detail_event_carries_rule_and_attempted_parameters() {
+    use astroid_shared::events::PolicyViolationDetail;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let asset = Address::generate(&env);
+    let recip = Address::generate(&env);
+    let policy_id = String::from_str(&env, "max_txn");
+    let attempted_amount: i128 = 1_000_001;
+
+    let _ = p.try_check_transfer(&policy_id, &asset, &recip, &attempted_amount);
+
+    let want_topic: Val = Symbol::new(&env, "viol_dtl").into_val(&env);
+    let data = env
+        .events()
+        .all()
+        .iter()
+        .find(|(_, topics, _)| topics.contains(want_topic))
+        .map(|(_, _, data)| data)
+        .expect("PolicyViolationDetail event must be emitted on a rejected transaction");
+
+    let detail: PolicyViolationDetail = TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!(detail.policy_id, policy_id);
+    assert_eq!(detail.asset, asset);
+    assert_eq!(detail.recipient, recip);
+    assert_eq!(detail.amount, attempted_amount);
+    // The violated rule's sub-reason is named, not collapsed to a generic code.
+    assert_eq!(detail.reason, Symbol::new(&env, "above_max"));
+}
+
 // --- Merchant blacklist tests ---
 
 #[test]

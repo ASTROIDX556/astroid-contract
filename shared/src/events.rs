@@ -1665,6 +1665,68 @@ pub fn policy_approved(
     );
 }
 
+/// Topic action of [`policy_violation_detailed`] (Issue #621).
+pub const POLICY_VIOLATION_DETAIL: Symbol = symbol_short!("viol_dtl");
+
+/// Typed payload of [`policy_violation_detailed`] (Issue #621).
+///
+/// Carries the parameters of the specific transaction a rule rejected, so an
+/// off-chain indexer or monitoring dashboard can audit *why* a spend was
+/// blocked without re-deriving it from the reverted call's arguments (which
+/// Soroban discards along with every other event of a failed invocation —
+/// this is why the emitting call site must be on a non-reverting path, or
+/// must publish before returning the error, same as every other policy
+/// violation event in this module).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyViolationDetail {
+    /// The policy that evaluated the transaction and refused it.
+    pub policy_id: String,
+    /// The `UPPER_SNAKE_CASE`-style sub-reason naming the rule that denied the
+    /// request (e.g. `not_whitelisted`, `above_agent_tx_limit`).
+    pub reason: Symbol,
+    /// The asset the attempted transfer would have moved.
+    pub asset: Address,
+    /// The recipient the attempted transfer would have paid.
+    pub recipient: Address,
+    /// The amount the attempted transfer would have moved.
+    pub amount: i128,
+    /// The ledger timestamp the refusal was decided at.
+    pub rejected_at: u64,
+}
+
+/// `PolicyViolationDetail` — topic `("policy", "viol_dtl", policy_id)`, data
+/// [`PolicyViolationDetail`] (Issue #621).
+///
+/// A richer companion to [`policy_violation`]: where that event carries only
+/// the policy id and the reason symbol, this one also names the attempted
+/// transaction parameters (asset, recipient, amount) so off-chain indexers and
+/// UI clients get immediate, structured visibility into exactly what was
+/// rejected and why, without decoding anything beyond this single payload.
+pub fn policy_violation_detailed(
+    env: &Env,
+    policy_id: &String,
+    reason: Symbol,
+    asset: &Address,
+    recipient: &Address,
+    amount: i128,
+) {
+    emit_for(
+        env,
+        topic::POLICY,
+        POLICY_VIOLATION_DETAIL,
+        policy_id.clone(),
+        PolicyViolationDetail {
+            policy_id: policy_id.clone(),
+            reason,
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount,
+            rejected_at: env.ledger().timestamp(),
+        },
+    );
+}
+
 /// Emit a `PolicyCreated` event when a new policy is registered.
 pub fn policy_created(env: &Env, policy_id: &String, owner: &Address) {
     publish(

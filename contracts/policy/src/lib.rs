@@ -2322,9 +2322,13 @@ impl PolicyContract {
         require_positive_amount(payload.amount)?;
         let decision = Self::evaluate_policy_decision(&env, &policy_id, &payload)?;
         // A refusal is observable here exactly as it is through
-        // `check_transfer`: one `PolicyViolation` event naming the rule.
+        // `check_transfer`: one `PolicyViolation` event naming the rule, plus
+        // the richer `PolicyViolationDetail` event naming the attempted
+        // asset/recipient/amount (Issue #621) — the dry run must report
+        // exactly what the write path reports, never a subset or a superset.
         if let Some(reason) = decision.reason() {
             Self::report_denial(&env, &policy_id, reason);
+            Self::report_violation_detail(&env, &policy_id, reason, &payload);
         }
         Ok(decision)
     }
@@ -3144,7 +3148,11 @@ impl PolicyContract {
     /// reported, publishing the violation event exactly once. On a passing
     /// decision, publishes `PolicyApproved` (Issue #774) so an indexer can
     /// observe every evaluated transaction, allowed or denied, instead of
-    /// only ever seeing its refusals.
+    /// only ever seeing its refusals. On a denial, also publishes the richer
+    /// [`events::PolicyViolationDetail`] event naming the violated rule's
+    /// sub-reason alongside the attempted asset, recipient and amount (Issue
+    /// #621), so off-chain indexers see exactly what transaction was rejected
+    /// without decoding anything beyond this one payload.
     fn enforce_decision(
         env: &Env,
         policy_id: &String,
@@ -3164,9 +3172,33 @@ impl PolicyContract {
             }
             Some(reason) => {
                 Self::report_denial(env, policy_id, reason);
+                Self::report_violation_detail(env, policy_id, reason, payload);
                 Err(reason.to_error())
             }
         }
+    }
+
+    /// Publish the [`events::PolicyViolationDetail`] companion event for a
+    /// denial (Issue #621): the violated rule's sub-reason plus the exact
+    /// asset, recipient and amount that were attempted. Shared by
+    /// [`Self::evaluate_policy`] (the dry run) and [`Self::enforce_decision`]
+    /// (`check_transfer`'s write path) so the two report identical events for
+    /// the identical decision.
+    fn report_violation_detail(
+        env: &Env,
+        policy_id: &String,
+        reason: PolicyDenialReason,
+        payload: &TransactionPayload,
+    ) {
+        let sub_reason = soroban_sdk::Symbol::new(env, reason.as_str());
+        events::policy_violation_detailed(
+            env,
+            policy_id,
+            sub_reason,
+            &payload.asset,
+            &payload.recipient,
+            payload.amount,
+        );
     }
 
     /// Validate an incoming agent spending request against the policy's
