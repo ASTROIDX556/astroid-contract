@@ -829,6 +829,22 @@ impl Error {
     /// spending velocity breaches the wallet's configured guardrail.
     #[allow(non_upper_case_globals)]
     pub const VelocityExceeded: Error = Error::VelocityLimitExceeded;
+
+    /// INVALID_POLICY_LIMIT (Issue #764): named constant for a malformed
+    /// policy spending limit or threshold — a negative value where the
+    /// policy requires a non-negative one (`Policy::max_amount`, a
+    /// per-`(policy, asset)` allowance limit, or an agent per-transaction or
+    /// daily spend cap). A named alias of [`Error::InvalidAmount`] (12), so
+    /// the wire code every existing consumer already decodes for a rejected
+    /// policy parameter is unchanged.
+    #[allow(non_upper_case_globals)]
+    pub const INVALID_POLICY_LIMIT: Error = Error::InvalidAmount;
+
+    /// EXPIRED_POLICY (Issue #764): named constant for a policy whose
+    /// configured expiry has passed, so it refuses every spend. A named
+    /// alias of [`Error::PolicyExpired`] (25); no code changed.
+    #[allow(non_upper_case_globals)]
+    pub const EXPIRED_POLICY: Error = Error::PolicyExpired;
 }
 
 /// Budget spend errors, kept separate from the protocol-wide error enum so
