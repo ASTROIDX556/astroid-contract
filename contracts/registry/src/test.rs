@@ -4558,3 +4558,56 @@ fn register_org_rejects_duplicate_and_non_admin() {
         Err(Ok(Error::Unauthorized))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #609: exhaustive RBAC unit tests — unauthorized mutation attempts,
+// admin key rotation, and invalid/duplicate module registrations.
+//
+// The suite above already covers this surface extensively (e.g.
+// `non_admin_cannot_register_org`, `admin_rotation`, `only_the_current_admin_can_rotate_the_authority`,
+// `register_org_rejects_duplicate_and_non_admin`, `register_module_rejects_zero_contract`,
+// `unauthorized_accounts_are_rejected`, `unauthorized_upgrade_attempts_are_rejected`); this
+// test pins the issue's literal acceptance criteria (unauthorized mutation,
+// a rotated admin's old key losing authority, and duplicate module
+// registration) together in one place.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rbac_unauthorized_mutation_rotation_and_duplicate_module_are_all_rejected() {
+    let (env, client, admin) = setup();
+    let org = String::from_str(&env, "acme");
+    let owner = Address::generate(&env);
+    client.register_org(&admin, &org, &owner);
+
+    // Unauthorized mutation attempt: a non-owner, non-admin caller cannot
+    // register a module for someone else's org.
+    let intruder = Address::generate(&env);
+    let module_addr = env.register_contract(None, RegistryContract);
+    assert_eq!(
+        client.try_register_module(&intruder, &org, &ModuleKind::Treasury, &module_addr),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // The rightful owner succeeds.
+    client.register_module(&owner, &org, &ModuleKind::Treasury, &module_addr);
+
+    // Invalid/duplicate module registration: registering the same org+kind
+    // pair again fails deterministically.
+    assert_eq!(
+        client.try_register_module(&owner, &org, &ModuleKind::Treasury, &module_addr),
+        Err(Ok(Error::ModuleAlreadyRegistered))
+    );
+
+    // Admin key rotation: after the admin is rotated, the old admin can no
+    // longer perform admin-gated actions, and the new admin can.
+    let new_admin = Address::generate(&env);
+    client.set_admin(&admin, &new_admin);
+
+    let org2 = String::from_str(&env, "beta");
+    let owner2 = Address::generate(&env);
+    assert_eq!(
+        client.try_register_org(&admin, &org2, &owner2),
+        Err(Ok(Error::Unauthorized))
+    );
+    client.register_org(&new_admin, &org2, &owner2);
+}

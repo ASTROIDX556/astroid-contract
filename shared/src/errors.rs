@@ -817,6 +817,14 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
 
+    /// ESCROW_NOT_READY (Issue #617): named constant for the beneficiary-facing
+    /// "claim/refund attempted before the release clock matured" refusal. A
+    /// named alias of [`Error::TimeLockActive`] (81) — the exact code `claim`
+    /// and `refund` already return for a premature call — so the wire value
+    /// every existing consumer decodes is unchanged.
+    #[allow(non_upper_case_globals)]
+    pub const ESCROW_NOT_READY: Error = Error::TimeLockActive;
+
     /// QUORUM_NOT_MET (Issue #459): the multisig's name for a verified quorum
     /// tally below the configured weight threshold. The explicit code is
     /// [`Error::QuorumNotMet`] (94), distinct from `THRESHOLD_NOT_MET` (61) and
@@ -1292,6 +1300,7 @@ pub const POLICY_DENIED: Error = Error::PolicyDenied;
 pub const UNAUTHORIZED_PRINCIPAL: Error = Error::Unauthorized;
 pub const ESCROW_EXPIRED: Error = Error::EscrowExpired;
 pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
+pub const ESCROW_NOT_READY: Error = Error::TimeLockActive;
 pub const MULTISIG_THRESHOLD_NOT_MET: Error = Error::ThresholdNotMet;
 pub const MULTISIG_DUPLICATE_SIGNER: Error = Error::AlreadySigned;
 pub const REGISTRY_ALREADY_INITIALIZED: Error = Error::AlreadyInitialized;

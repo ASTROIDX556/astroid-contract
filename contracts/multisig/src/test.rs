@@ -3456,3 +3456,46 @@ fn emergency_lock_blocks_signer_and_threshold_mutations() {
     h.client.remove_signer(&h.signers[0], &new_signer);
     assert_eq!(h.client.get_signers().len(), 3);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #616: strict multi-signature threshold verification — active signer
+// membership at snapshot time, duplicate-signer rejection in one approval
+// batch, and a dedicated error code.
+//
+// The suite above already covers this extensively (e.g.
+// `duplicate_signer_rejected_on_init`, `double_approval_rejected`,
+// `duplicate_approval_cannot_stack_weight`, `non_signer_cannot_propose_or_approve`,
+// `approval_from_removed_signer_no_longer_counts`,
+// `removed_signer_approval_does_not_count_in_batch`); this test pins the
+// issue's literal acceptance criteria — duplicate signers within a single
+// batch, and a removed signer failing the active-membership check — against
+// the dedicated error codes it asks for.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verify_signer_weights_rejects_duplicate_signers_in_one_batch() {
+    let h = setup(&[2, 2, 2], 3);
+    let batch = vec![&h.env, h.signers[0].clone(), h.signers[0].clone()];
+    assert_eq!(
+        h.client.try_verify_signer_weights(&batch),
+        Err(Ok(Error::AlreadySigned))
+    );
+}
+
+#[test]
+fn verify_signer_weights_rejects_a_signer_removed_since_the_snapshot() {
+    let h = setup(&[2, 2, 2], 3);
+    h.client.remove_signer(&h.signers[0], &h.signers[2]);
+    let batch = vec![&h.env, h.signers[2].clone()];
+    assert_eq!(
+        h.client.try_verify_signer_weights(&batch),
+        Err(Ok(Error::NotASigner))
+    );
+}
+
+#[test]
+fn verify_signer_weights_accepts_the_current_active_signer_set() {
+    let h = setup(&[2, 2, 2], 3);
+    let batch = vec![&h.env, h.signers[0].clone(), h.signers[1].clone()];
+    assert_eq!(h.client.verify_signer_weights(&batch), 4);
+}
