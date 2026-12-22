@@ -653,7 +653,7 @@ impl EscrowContract {
         };
         store_escrow(&env, id, &escrow);
 
-        events::escrow_created(&env, id, &sender, &recipient, &arbiter);
+        events::escrow_created_v2(&env, id, &sender, &recipient, &assets, unlock_time);
         events::escrow_funded(&env, id, &sender, funded_amount);
         events::emit(
             &env,
@@ -736,12 +736,8 @@ impl EscrowContract {
         };
         store_escrow(&env, id, &escrow);
 
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("funded"),
-            (id, sender.clone(), recipient.clone(), assets.clone()),
-        );
+        events::escrow_created_v2(&env, id, &sender, &recipient, &assets, effective_deadline);
+        events::escrow_funded(&env, id, &sender, funded_amount);
         events::emit(
             &env,
             events::topic::ESCROW,
@@ -755,16 +751,6 @@ impl EscrowContract {
                 schedule.start_time,
                 schedule.end_time,
             ),
-        );
-        events::publish(
-            &env,
-            ContractEvent::EscrowCreated {
-                escrow_id: id,
-                sender,
-                recipient,
-                assets,
-                deadline: effective_deadline,
-            },
         );
         Ok(id)
     }
@@ -833,16 +819,7 @@ impl EscrowContract {
                 unlock_time,
             ),
         );
-        events::publish(
-            &env,
-            ContractEvent::EscrowCreated {
-                escrow_id: id,
-                sender,
-                recipient,
-                assets,
-                deadline: unlock_time,
-            },
-        );
+        events::escrow_created_v2(&env, id, &sender, &recipient, &assets, unlock_time);
         Ok(id)
     }
 
@@ -875,27 +852,7 @@ impl EscrowContract {
         escrow.state = EscrowState::Funded;
         store_escrow(&env, id, &escrow);
 
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("funded"),
-            (
-                id,
-                escrow.sender.clone(),
-                escrow.recipient.clone(),
-                escrow.assets.clone(),
-            ),
-        );
-        events::publish(
-            &env,
-            ContractEvent::EscrowCreated {
-                escrow_id: id,
-                sender: escrow.sender.clone(),
-                recipient: escrow.recipient.clone(),
-                assets: escrow.assets.clone(),
-                deadline: escrow.deadline,
-            },
-        );
+        events::escrow_funded(&env, id, &sender, total);
         Ok(())
     }
 
