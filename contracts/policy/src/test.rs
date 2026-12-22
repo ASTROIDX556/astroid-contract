@@ -6057,3 +6057,185 @@ fn check_transfer_against_an_expired_policy_reports_expired_policy() {
     assert_eq!(res, Err(Ok(Error::PolicyExpired)));
     assert_eq!(res, Err(Ok(Error::EXPIRED_POLICY)));
 }
+
+// ---------------------------------------------------------------------------
+// Issue #774: rule-parameter validation and approve/deny event emission.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_composite_rule_rejects_a_negative_max_amount_threshold() {
+    // A negative `MaxAmount` threshold can never be satisfied — every
+    // evaluated amount is strictly positive — so the leaf would silently
+    // deny every transfer it is composed into. Rejected at registration.
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "neg-max");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let mut tree: RuleTree = vec![&env];
+    tree.push_back(leaf_amount(RuleOp::MaxAmount, -1, &env));
+    let res = client.try_set_composite_rule(&owner, &pid, &tree);
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
+#[test]
+fn set_composite_rule_rejects_a_negative_min_amount_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "neg-min");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let mut tree: RuleTree = vec![&env];
+    tree.push_back(leaf_amount(RuleOp::MinAmount, -5, &env));
+    let res = client.try_set_composite_rule(&owner, &pid, &tree);
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
+#[test]
+fn set_composite_rule_accepts_a_zero_max_amount_threshold() {
+    // Zero remains a legitimate, deliberate "deny all transfers through this
+    // leaf" building block (e.g. composed with `Not`), unlike a negative
+    // threshold which can never be satisfied either way.
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "zero-max");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let mut tree: RuleTree = vec![&env];
+    tree.push_back(leaf_amount(RuleOp::MaxAmount, 0, &env));
+    client.set_composite_rule(&owner, &pid, &tree);
+    assert_eq!(client.get_composite_rule(&pid), tree);
+}
+
+#[test]
+fn add_policy_rule_also_rejects_a_negative_amount_threshold() {
+    // The rule-stack entry point shares `validate_rule_tree` with the
+    // composite tree, so the same guard applies there too.
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "stack-neg");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let mut tree: RuleTree = vec![&env];
+    tree.push_back(leaf_amount(RuleOp::MaxAmount, -100, &env));
+    let res = client.try_add_policy_rule(&owner, &pid, &tree);
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
+#[test]
+fn check_transfer_emits_policy_approved_on_success() {
+    // Issue #774: the allowed counterpart of `PolicyViolation` — a consumer
+    // must be able to observe every evaluated transfer, not only its
+    // refusals.
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "approved-ok");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    client.check_transfer(&pid, &asset, &recipient, &250);
+
+    assert_event(&env, "PolicyApproved");
+    assert_no_event(&env, "PolicyViolation");
+
+    let expected_topic = Symbol::new(&env, "PolicyApproved");
+    let matched = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(_, topics, _)| {
+            topics.len() == 1
+                && Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                    == Some(expected_topic.clone())
+        })
+        .last();
+    let (_, _, data) = matched.expect("PolicyApproved event should be emitted");
+    let (ev_pid, ev_asset, ev_recipient, ev_amount): (String, Address, Address, i128) =
+        TryFromVal::try_from_val(&env, &data).expect("decode PolicyApproved payload");
+    assert_eq!(ev_pid, pid);
+    assert_eq!(ev_asset, asset);
+    assert_eq!(ev_recipient, recipient);
+    assert_eq!(ev_amount, 250);
+}
+
+#[test]
+fn check_transfer_does_not_emit_policy_approved_when_denied() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "denied-no-approve");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &100,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let res = client.try_check_transfer(&pid, &asset, &recipient, &500);
+    assert_eq!(res, Err(Ok(Error::PolicyConstraintUnmet)));
+    assert_no_event(&env, "PolicyApproved");
+    assert_event(&env, "PolicyViolation");
+}

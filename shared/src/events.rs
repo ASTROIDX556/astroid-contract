@@ -499,6 +499,16 @@ pub enum ContractEvent {
     },
     /// A policy rejected a transfer.
     PolicyViolation { policy_id: String, reason: Symbol },
+    /// A policy allowed a transfer (Issue #774): the counterpart of
+    /// `PolicyViolation` so an indexer can account for every evaluated
+    /// transaction, approved or denied, without inferring an approval from
+    /// the absence of a violation event.
+    PolicyApproved {
+        policy_id: String,
+        asset: Address,
+        recipient: Address,
+        amount: i128,
+    },
     /// A policy rejected a transfer because its configured duration expired
     /// (`checked_at >= expired_at`, Issue #587).
     PolicyExpired {
@@ -878,6 +888,17 @@ pub fn publish(env: &Env, event: ContractEvent) {
         ContractEvent::PolicyViolation { policy_id, reason } => {
             env.events()
                 .publish((Symbol::new(env, "PolicyViolation"),), (policy_id, reason));
+        }
+        ContractEvent::PolicyApproved {
+            policy_id,
+            asset,
+            recipient,
+            amount,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyApproved"),),
+                (policy_id, asset, recipient, amount),
+            );
         }
         ContractEvent::PolicyExpired {
             policy_id,
@@ -1532,6 +1553,28 @@ pub fn policy_violation(env: &Env, policy_id: &String, reason: Symbol) {
         topic::POLICY,
         symbol_short!("violation"),
         (policy_id.clone(), reason),
+    );
+}
+
+/// `PolicyApproved` (Issue #774) — the allowed counterpart of
+/// [`policy_violation`]: published once a transfer has cleared every policy
+/// gate, so a consumer can observe every evaluated transaction rather than
+/// only its refusals.
+pub fn policy_approved(
+    env: &Env,
+    policy_id: &String,
+    asset: &Address,
+    recipient: &Address,
+    amount: i128,
+) {
+    publish(
+        env,
+        ContractEvent::PolicyApproved {
+            policy_id: policy_id.clone(),
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount,
+        },
     );
 }
 
