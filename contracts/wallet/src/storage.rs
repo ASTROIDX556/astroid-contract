@@ -117,10 +117,14 @@ fn set_persistent<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
 }
 
 pub(crate) fn load_wallet(env: &Env, id: u64) -> Result<WalletData, Error> {
-    env.storage()
+    let key = DataKey::Wallet(id);
+    let data: WalletData = env
+        .storage()
         .persistent()
-        .get(&DataKey::Wallet(id))
-        .ok_or(Error::NotFound)
+        .get(&key)
+        .ok_or(Error::NotFound)?;
+    bump_persistent(env, &key);
+    Ok(data)
 }
 
 pub(crate) fn store_wallet(env: &Env, id: u64, data: &WalletData) {
@@ -133,26 +137,36 @@ pub(crate) fn bump_wallet(env: &Env, id: u64) {
 
 /// Whether `asset` is registered as a supported token of wallet `id`.
 pub(crate) fn is_asset_supported(env: &Env, id: u64, asset: &Address) -> bool {
-    env.storage()
-        .persistent()
-        .has(&DataKey::SupportedAsset(id, asset.clone()))
+    let key = DataKey::SupportedAsset(id, asset.clone());
+    if env.storage().persistent().has(&key) {
+        bump_persistent(env, &key);
+        true
+    } else {
+        false
+    }
 }
 
 /// Register `asset` as a supported token of wallet `id`. Idempotent: the first
-/// deposit of an asset registers it, later deposits leave the entry alone.
+/// deposit of an asset registers it, later deposits refresh its TTL.
 pub(crate) fn mark_asset_supported(env: &Env, id: u64, asset: &Address) {
     let key = DataKey::SupportedAsset(id, asset.clone());
     if !env.storage().persistent().has(&key) {
         set_persistent(env, &key, &true);
+    } else {
+        bump_persistent(env, &key);
     }
 }
 
 /// Tracked balance of `asset` held for wallet `id`; `0` when never funded.
 pub(crate) fn read_balance(env: &Env, id: u64, asset: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::Balance(id, asset.clone()))
-        .unwrap_or(0)
+    let key = DataKey::Balance(id, asset.clone());
+    match env.storage().persistent().get(&key) {
+        Some(amount) => {
+            bump_persistent(env, &key);
+            amount
+        }
+        None => 0,
+    }
 }
 
 /// Overwrite the tracked balance of `asset` for wallet `id`.
@@ -180,10 +194,14 @@ pub(crate) fn org(env: &Env) -> Option<String> {
 
 /// Whether wallet `id` is excused from the policy gate.
 pub(crate) fn policy_bypass(env: &Env, id: u64) -> bool {
-    env.storage()
-        .persistent()
-        .get(&DataKey::PolicyBypass(id))
-        .unwrap_or(false)
+    let key = DataKey::PolicyBypass(id);
+    match env.storage().persistent().get(&key) {
+        Some(bypass) => {
+            bump_persistent(env, &key);
+            bypass
+        }
+        None => false,
+    }
 }
 
 /// Take the re-entrancy lock, refusing with [`Error::InvalidState`] if a
@@ -212,10 +230,14 @@ pub(crate) fn release_lock(env: &Env) {
 }
 
 pub(crate) fn read_timelock(env: &Env, id: u64) -> u64 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::Timelock(id))
-        .unwrap_or(0)
+    let key = DataKey::Timelock(id);
+    match env.storage().persistent().get(&key) {
+        Some(unlock_time) => {
+            bump_persistent(env, &key);
+            unlock_time
+        }
+        None => 0,
+    }
 }
 
 pub(crate) fn set_timelock(env: &Env, id: u64, unlock_time: u64) {

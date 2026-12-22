@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Wallet Contract
 //!
 //! Programmable, stateful custody wallets for AI agents. The contract is the
@@ -309,11 +310,23 @@ impl VelocityGate {
             return Ok(());
         };
         // A sum that does not even fit in an i128 exceeds every ceiling.
-        let within = WalletContract::velocity_total(&usage)?
+        let current_spent = WalletContract::velocity_total(&usage)?;
+        let within = current_spent
             .checked_add(amount)
             .map(|after| after <= limit.max_amount)
             .unwrap_or(false);
-        ensure!(within, Error::VelocityLimitExceeded);
+        if !within {
+            events::wallet_velocity_limit_exceeded(
+                env,
+                self.wallet_id,
+                asset,
+                amount,
+                current_spent,
+                limit.max_amount,
+                limit.window_seconds,
+            );
+            return Err(Error::VelocityExceeded);
+        }
         let current = usage.spent.get(0).unwrap_or(0).safe_add(amount)?;
         usage.spent.set(0, current);
         self.entries
@@ -624,9 +637,30 @@ impl WalletContract {
 
     /// Read a wallet's velocity ceiling for `asset`, if any.
     pub fn get_velocity_limit(env: Env, wallet_id: u64, asset: Address) -> Option<VelocityLimit> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::VelocityLimit(wallet_id, asset))
+        let key = DataKey::VelocityLimit(wallet_id, asset);
+        let limit: Option<VelocityLimit> = env.storage().persistent().get(&key);
+        if limit.is_some() {
+            Self::bump_persistent(&env, &key);
+        }
+        limit
+    }
+
+    /// Pre-flight spending velocity guardrail check (Issue #588).
+    ///
+    /// Validates whether `amount` of `asset` can be spent from `wallet_id`
+    /// without breaching its rolling velocity window. Emits
+    /// `WalletVelocityLimitExceeded` and returns [`Error::VelocityExceeded`]
+    /// when the spend would exceed the configured ceiling. Persists nothing.
+    pub fn check_velocity_limit(
+        env: Env,
+        wallet_id: u64,
+        asset: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        require_positive_amount(amount)?;
+        let _ = Self::load_wallet(&env, wallet_id)?;
+        let mut gate = VelocityGate::new(&env, wallet_id);
+        gate.enforce(&env, &asset, amount)
     }
 
     /// Volume of `asset` that has left the wallet within the current rolling
@@ -712,9 +746,12 @@ impl WalletContract {
 
     /// Read a wallet's rate-limit config, if any.
     pub fn get_rate_limit(env: Env, wallet_id: u64) -> Option<RateLimitConfig> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::RateLimit(wallet_id))
+        let key = DataKey::RateLimit(wallet_id);
+        let config: Option<RateLimitConfig> = env.storage().persistent().get(&key);
+        if config.is_some() {
+            Self::bump_persistent(&env, &key);
+        }
+        config
     }
 
     /// Volume and transaction count that have left the wallet within the
@@ -773,6 +810,14 @@ impl WalletContract {
         // token contract, so registration is implicit and needs no separate
         // admin step (Issue #496).
         storage::mark_asset_supported(&env, wallet_id, &asset);
+        events::emit_wallet_transfer(
+            &env,
+            wallet_id,
+            &from,
+            &env.current_contract_address(),
+            &asset,
+            amount,
+        );
         events::publish(
             &env,
             events::ContractEvent::WalletFunded {
@@ -814,7 +859,17 @@ impl WalletContract {
             Self::unlock(&env);
             return Err(e);
         }
+        // The original `transfer`/`executed` event stays for existing
+        // subscribers; the standardized event below is emitted alongside it.
         events::transfer_executed(&env, &env.current_contract_address(), &to, &asset, amount);
+        events::emit_wallet_transfer(
+            &env,
+            wallet_id,
+            &env.current_contract_address(),
+            &to,
+            &asset,
+            amount,
+        );
         Self::unlock(&env);
         Ok(())
     }
@@ -1230,9 +1285,12 @@ impl WalletContract {
 
     /// Read the per-asset budget id, if any.
     pub fn get_asset_budget_id(env: Env, asset: Address) -> Option<String> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::AssetBudgetId(asset))
+        let key = DataKey::AssetBudgetId(asset);
+        let budget_id: Option<String> = env.storage().persistent().get(&key);
+        if budget_id.is_some() {
+            Self::bump_persistent(&env, &key);
+        }
+        budget_id
     }
 
     /// Clear a per-asset budget id (admin only).

@@ -323,8 +323,16 @@ fn unknown_wallet_fails_not_found() {
 fn standard_events_emitted() {
     let h = setup();
     let owner = Address::generate(&h.env);
+    let recipient = Address::generate(&h.env);
     let id = h.client.create_wallet(&owner);
     assert_event(&h.env, "WalletCreated");
+
+    mint(&h, &owner, 1_000);
+    h.client.deposit(&id, &owner, &h.token, &1_000);
+    assert_event(&h.env, "TransferExecuted");
+
+    h.client.transfer(&owner, &id, &recipient, &h.token, &250);
+    assert_event(&h.env, "TransferExecuted");
 
     h.client.freeze(&owner, &id);
     assert_event(&h.env, "WalletStateChanged");
@@ -3379,4 +3387,155 @@ fn parameterized_timelock_cannot_bypass_stored_timelock() {
         .transfer_with_timelock(&owner, &id, &to, &h.token, &200, &1);
     assert_eq!(h.client.balance(&id, &h.token), 800);
     assert_eq!(token_balance(&h, &to), 200);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #586: persistent storage TTL extension on wallet reads/writes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persistent_storage_ttl_is_extended_during_core_wallet_operations() {
+    use astroid_shared::constants::{PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD};
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let h = setup();
+    let owner = Address::generate(&h.env);
+    let id = h.client.create_wallet(&owner);
+    mint(&h, &owner, 1_000);
+    h.client.deposit(&id, &owner, &h.token, &1_000);
+    h.client
+        .set_velocity_limit(&owner, &id, &h.token, &500, &60);
+
+    let contract_id = h.client.address.clone();
+    let wallet_key = crate::storage::DataKey::Wallet(id);
+    let balance_key = crate::storage::DataKey::Balance(id, h.token.clone());
+    let vel_key = crate::storage::DataKey::VelocityLimit(id, h.token.clone());
+
+    let advance = PERSISTENT_BUMP_AMOUNT - PERSISTENT_LIFETIME_THRESHOLD + 100;
+    h.env.ledger().with_mut(|l| l.sequence_number += advance);
+
+    let ttl_before = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&wallet_key)
+    });
+    assert!(ttl_before <= PERSISTENT_LIFETIME_THRESHOLD);
+
+    // Core reads refresh persistent TTLs.
+    let _ = h.client.get_wallet(&id);
+    assert_eq!(h.client.balance(&id, &h.token), 1_000);
+    assert!(h.client.get_velocity_limit(&id, &h.token).is_some());
+
+    h.env.as_contract(&contract_id, || {
+        let persistent = h.env.storage().persistent();
+        assert!(persistent.get_ttl(&wallet_key) >= PERSISTENT_BUMP_AMOUNT);
+        assert!(persistent.get_ttl(&balance_key) >= PERSISTENT_BUMP_AMOUNT);
+        assert!(persistent.get_ttl(&vel_key) >= PERSISTENT_BUMP_AMOUNT);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Issue #588: spending velocity guardrail check, VelocityExceeded & event
+// ---------------------------------------------------------------------------
+
+#[test]
+fn check_velocity_limit_blocks_rapid_spends_and_recovers_after_window() {
+    let h = setup();
+    let owner = Address::generate(&h.env);
+    let recipient = Address::generate(&h.env);
+    let id = h.client.create_wallet(&owner);
+    mint(&h, &owner, 5_000);
+    h.client.deposit(&id, &owner, &h.token, &5_000);
+
+    h.env.ledger().with_mut(|l| l.timestamp = 10_000);
+    // Allow at most 300 per 60-second rolling window.
+    h.client
+        .set_velocity_limit(&owner, &id, &h.token, &300, &60);
+
+    // Pre-flight check passes when within ceiling.
+    h.client.check_velocity_limit(&id, &h.token, &100);
+
+    // Execute 3 rapid micro-transactions of 100 each (hits ceiling of 300).
+    h.client.transfer(&owner, &id, &recipient, &h.token, &100);
+    h.client.transfer(&owner, &id, &recipient, &h.token, &100);
+    h.client.transfer(&owner, &id, &recipient, &h.token, &100);
+    assert_eq!(token_balance(&h, &recipient), 300);
+
+    // Next micro-transaction breaches velocity limit.
+    assert_eq!(
+        h.client.try_check_velocity_limit(&id, &h.token, &1),
+        Err(Ok(Error::VelocityExceeded))
+    );
+    assert_eq!(
+        h.client.try_transfer(&owner, &id, &recipient, &h.token, &1),
+        Err(Ok(Error::VelocityExceeded))
+    );
+    assert_eq!(token_balance(&h, &recipient), 300);
+
+    // Advance past the 60s rolling window: guardrail resets and allows spend.
+    h.env.ledger().with_mut(|l| l.timestamp = 10_060);
+    h.client.check_velocity_limit(&id, &h.token, &150);
+    h.client.transfer(&owner, &id, &recipient, &h.token, &150);
+    assert_eq!(token_balance(&h, &recipient), 450);
+}
+
+mod policy_hook_failures {
+    use super::*;
+
+    /// Policy that never allows: it traps on `TRAP_AMOUNT` and otherwise
+    /// refuses with an error other than `PolicyDenied`.
+    #[contract]
+    pub struct FaultyPolicyContract;
+
+    const TRAP_AMOUNT: i128 = 13;
+
+    #[contractimpl]
+    impl FaultyPolicyContract {
+        pub fn check_transfer(
+            _env: Env,
+            _policy_id: String,
+            _asset: Address,
+            _recipient: Address,
+            amount: i128,
+        ) -> Result<(), Error> {
+            if amount == TRAP_AMOUNT {
+                panic!("policy trapped");
+            }
+            Err(Error::Unauthorized)
+        }
+    }
+
+    fn wired(h: &Harness) {
+        let policy = h.env.register_contract(None, FaultyPolicyContract);
+        h.client.set_policy(&h.admin, &policy);
+    }
+
+    #[test]
+    fn transfer_fails_closed_when_policy_call_traps() {
+        let h = setup();
+        wired(&h);
+        let (id, _owner, agent) = funded_agent_wallet(&h, 5_000);
+
+        let to = Address::generate(&h.env);
+        assert_eq!(
+            h.client
+                .try_transfer(&agent, &id, &to, &h.token, &TRAP_AMOUNT),
+            Err(Ok(Error::PolicyDenied))
+        );
+        assert_eq!(h.client.balance(&id, &h.token), 5_000);
+        assert_eq!(token_balance(&h, &to), 0);
+    }
+
+    #[test]
+    fn any_policy_contract_error_maps_to_policy_denied() {
+        let h = setup();
+        wired(&h);
+        let (id, _owner, agent) = funded_agent_wallet(&h, 5_000);
+
+        let to = Address::generate(&h.env);
+        assert_eq!(
+            h.client.try_transfer(&agent, &id, &to, &h.token, &10),
+            Err(Ok(Error::PolicyDenied))
+        );
+        assert_eq!(h.client.balance(&id, &h.token), 5_000);
+        assert_eq!(token_balance(&h, &to), 0);
+    }
 }

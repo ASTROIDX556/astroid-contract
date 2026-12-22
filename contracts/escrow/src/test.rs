@@ -1,5 +1,24 @@
-const START: u64 = 1_000;
+extern crate std;
 
+use ed25519_dalek::{Signer, SigningKey};
+use soroban_sdk::{
+    symbol_short,
+    testutils::{
+        Address as _, AuthorizedFunction, AuthorizedInvocation, Events, Ledger, MockAuth,
+        MockAuthInvoke,
+    },
+    token, vec, Address, Bytes, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
+};
+
+use astroid_shared::errors::{Error, MilestoneError};
+use astroid_shared::types::AssetAmount;
+
+use crate::{
+    EscrowContract, EscrowContractClient, EscrowState, MilestoneSpec, MilestoneStatus,
+    OverrideSignature, ReleaseConditionConfig, ReleaseSchedule, ReleaseType,
+};
+
+const START: u64 = 1_000;
 const GRACE: u64 = 1_000;
 
 struct Harness<'a> {
@@ -187,6 +206,8 @@ fn counterparties(env: &Env, count: u32) -> Vec<Address> {
     }
     out
 }
+
+// --- Core multi-asset tests ---
 
 #[test]
 fn full_cycle_create_release() {
@@ -427,6 +448,8 @@ fn create_rejects_bad_override_config() {
     assert_eq!(r3, Err(Ok(Error::InvalidThreshold)));
 }
 
+// --- Override release tests ---
+
 #[test]
 fn override_release_with_threshold_signatures_releases_funds() {
     let h = setup(5_000, 1_000);
@@ -607,6 +630,8 @@ fn override_release_disabled_without_configured_signers() {
         .try_override_release(&id, &1u64, &vec![&h.env, sig1]);
     assert_eq!(res, Err(Ok(Error::Unauthorized)));
 }
+
+// --- Milestone tests ---
 
 /// Deposit a single-asset milestone escrow with the harness defaults.
 fn deposit_milestones(h: &Harness, amount: i128, deadline: u64, specs: &Vec<MilestoneSpec>) -> u64 {
@@ -1289,6 +1314,8 @@ fn initialize_and_fund_timelock_lifecycle() {
     assert_eq!(h.client.get(&id).state, EscrowState::Released);
 }
 
+// --- Grace period & cancellation (pr-137) ---
+
 #[test]
 fn release_after_grace_is_refused() {
     let h = setup(5_000, 0);
@@ -1419,6 +1446,8 @@ fn reclaim_rejected_after_release() {
     assert_eq!(balance(&h, &h.asset_a, &h.recipient), 5_000);
 }
 
+// --- bounded refund window ---
+
 /// Create a funded escrow whose refund window closes `refund_window` seconds
 /// after refunds open at `deadline + grace_period`.
 fn create_windowed(
@@ -1548,6 +1577,28 @@ fn an_absurd_window_saturates_instead_of_overflowing() {
     assert!(h.client.is_refundable(&id));
     h.client.refund(&h.sender, &id);
 }
+
+#[test]
+fn test_checked_arithmetic_boundaries() {
+    let h = setup(10_000, 0);
+    let schedule = ReleaseSchedule {
+        release_type: ReleaseType::Linear,
+        start_time: 100,
+        cliff_time: 200,
+        end_time: 300,
+    };
+    let res = h.client.try_create_scheduled(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &one_asset(&h, 1_000),
+        &schedule,
+        &u64::MAX,
+        &String::from_str(&h.env, "overflow test"),
+    );
+    assert!(res.is_err());
+}
+// --- Time-lock validation on `release` (Issue #238, #332) ---
 
 #[test]
 fn release_before_cliff_maturity_is_refused_with_escrow_not_ready() {
@@ -1878,6 +1929,8 @@ fn is_unlocked_tracks_schedule_maturity() {
     assert!(h.client.is_unlocked(&linear_id));
 }
 
+// --- Time-locked release verification (Issue #332) ---
+
 #[test]
 fn release_transitions_from_not_ready_to_ready_as_the_ledger_clock_advances() {
     let h = setup(10_000, 0);
@@ -1947,7 +2000,6 @@ fn scheduled_release_succeeds_once_the_release_time_has_passed() {
     assert_eq!(h.client.get(&id).state, EscrowState::Released);
     assert_eq!(balance(&h, &h.asset_a, &h.recipient), 10_000);
 }
-
 #[test]
 fn override_release_respects_the_time_lock() {
     // No public constructor combines a ReleaseSchedule with override signers,
@@ -2009,6 +2061,10 @@ fn override_release_respects_the_time_lock() {
     assert_eq!(h.client.get(&id).state, EscrowState::Released);
     assert_eq!(balance(&h, &h.asset_a, &h.recipient), 5_000);
 }
+//
+// Expiration is measured on the ledger clock against the stored `deadline` and
+// `grace_period`. Refunds open at `deadline + grace_period` (inclusive), the
+// same instant `release` closes, so the two windows never overlap.
 
 const DEADLINE: u64 = START + 100;
 
@@ -2398,6 +2454,10 @@ fn create_rejects_non_positive_amounts_and_non_future_expiry() {
     assert_eq!(h.client.try_get(&1), Err(Ok(Error::NotFound)));
 }
 
+// ---------------------------------------------------------------------------
+// Issue #216: Escrow release and refund conditions unit tests
+// ---------------------------------------------------------------------------
+
 #[test]
 fn conditional_release_and_timeout_refund_lifecycle() {
     // 1. Test successful conditional release
@@ -2462,6 +2522,10 @@ fn mutual_consent_cancel_and_post_grace_reclaim() {
     assert_eq!(h.client.get(&id).state, EscrowState::Refunded);
     assert_eq!(balance(&h, &h.asset_a, &h.sender), 5_000);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #233: token whitelist
+// ---------------------------------------------------------------------------
 
 /// Assert an event carrying the given `(category, action)` tuple topic.
 fn assert_event_topics(env: &Env, category: Symbol, action: Symbol) {
@@ -2797,6 +2861,10 @@ fn initialize_is_one_shot() {
     );
     assert_eq!(h.client.admin(), h.admin);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #323: multi-party release conditions
+// ---------------------------------------------------------------------------
 
 /// The arbiter's release is refused until `threshold` distinct participants
 /// have signed off, and the funds stay in custody the whole time.
@@ -3155,6 +3223,16 @@ fn escrows_without_a_condition_carry_no_release_condition() {
     assert_eq!(balances(&h), (0, 5_000, 0));
 }
 
+// --- EscrowLocked alias on early-release refusals (Issue #315) ---
+//
+// Issue #315 demands `ContractError::EscrowLocked` for premature release
+// attempts. The shared error table sits at Soroban's 50-case spec limit, so
+// the alias is published as a named constant equal to `TimelockNotExpired`:
+// same code, same wire name, no ABI change. These tests pin the name, the
+// identity and the enforcement on both value-leaving release paths.
+
+use astroid_shared::errors::Error as SharedError;
+
 #[test]
 fn escrow_locked_alias_is_bit_identical_to_timelock_not_expired() {
     // The alias is the exact same value: same discriminant, same wire name,
@@ -3275,6 +3353,8 @@ fn escrow_locked_gates_the_signature_override_too() {
     h.client.override_release(&id, &nonce, &sigs);
     assert_eq!(h.client.get(&id).state, EscrowState::Released);
 }
+
+// --- Time-lock release & expiry refunds (Issue #474) ---
 
 /// A time-locked escrow pays out at exactly `unlock_time` and not one second
 /// earlier: the ledger clock is the only release condition.
@@ -3468,6 +3548,10 @@ fn unfunded_expired_timelock_refund_moves_no_tokens() {
     assert_eq!(balance(&h, &h.asset_a, &h.client.address), 0);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #536: standardized fund release / refund events
+// ---------------------------------------------------------------------------
+
 /// Every `("escrow", action, id)` settlement event this contract published in
 /// the last invocation, decoded into the shared [`EscrowSettlement`] payload.
 fn settlement_events(
@@ -3530,6 +3614,63 @@ fn release_emits_standard_fund_released_event() {
         START + 50,
     );
     assert!(settlement_events(&h, ESCROW_FUNDS_REFUNDED, id).is_empty());
+}
+
+/// Issue #777 — `withdraw` (a partial vested release) publishes the same
+/// standardized `EscrowFundsReleased` event `release` does, carrying only the
+/// amount this call moved rather than the escrow's full configured assets.
+#[test]
+fn withdraw_emits_standard_fund_released_event_for_the_partial_amount() {
+    use astroid_shared::events::ESCROW_FUNDS_RELEASED;
+    let h = setup(10_000, 0);
+    let schedule = ReleaseSchedule {
+        release_type: ReleaseType::Linear,
+        start_time: START,
+        cliff_time: START + 200,
+        end_time: START + 1_000,
+    };
+    let id = h.client.create_scheduled(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &one_asset(&h, 10_000),
+        &schedule,
+        &(START + 1_000),
+        &String::from_str(&h.env, "linear"),
+    );
+
+    at(&h, START + 500);
+    h.client.withdraw(&h.recipient, &id, &3_000);
+
+    assert_single_settlement(
+        &h,
+        ESCROW_FUNDS_RELEASED,
+        id,
+        &h.recipient,
+        3_000,
+        START + 500,
+    );
+}
+
+/// Issue #777 — `claim` (the final vested release) publishes the same
+/// standardized event, for the amount it actually moved.
+#[test]
+fn claim_emits_standard_fund_released_event() {
+    use astroid_shared::events::ESCROW_FUNDS_RELEASED;
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+
+    at(&h, START + 100 + GRACE);
+    h.client.claim(&h.recipient, &id);
+
+    assert_single_settlement(
+        &h,
+        ESCROW_FUNDS_RELEASED,
+        id,
+        &h.recipient,
+        5_000,
+        START + 100 + GRACE,
+    );
 }
 
 #[test]
@@ -4246,6 +4387,10 @@ mod cleanup_expired_tests {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Issue #493 — standardized event emission through shared/events.rs.
+// ---------------------------------------------------------------------------
+
 #[test]
 fn token_approval_emits_canonical_topics() {
     use astroid_shared::events::topic;
@@ -4267,6 +4412,10 @@ fn token_approval_emits_canonical_topics() {
         .map(|(_, _, data)| Address::try_from_val(&h.env, &data).unwrap());
     assert_eq!(token, Some(h.asset_a.clone()));
 }
+
+// ---------------------------------------------------------------------------
+// Issue #498: time-lock enforcement and emergency cancellation
+// ---------------------------------------------------------------------------
 
 #[test]
 fn early_release_is_rejected_before_the_deadline() {
@@ -4392,35 +4541,6 @@ fn cancel_after_release_is_rejected() {
 }
 
 #[test]
-fn escrow_deterministic_error_codes_test() {
-    let h = setup(5_000, 0);
-    let id = deposit_basic(&h);
-    h.client.release(&h.arbiter, &id);
-    let res = h.client.try_release(&h.arbiter, &id);
-    assert_eq!(res, Err(Ok(Error::EscrowAlreadyClaimed)));
-}
-
-#[test]
-fn invalid_release_condition_and_not_ready_test() {
-    let h = setup(5_000, 0);
-    let res = h.client.try_create_with_release_condition(&ReleaseConditionConfig {
-        sender: h.sender.clone(),
-        recipient: h.recipient.clone(),
-        arbiter: h.arbiter.clone(),
-        assets: vec![&h.env, AssetAmount { asset: h.asset_a.clone(), amount: 1000 }],
-        deadline: h.deadline,
-        grace_period: 0,
-        refund_window: 0,
-        memo: String::from_str(&h.env, "test"),
-        override_signers: vec![&h.env],
-        override_threshold: 0,
-        participants: vec![&h.env],
-        approval_threshold: 1,
-    });
-    assert_eq!(res, Err(Ok(Error::InvalidReleaseCondition)));
-}
-
-#[test]
 fn withdraw_after_cancellation_is_rejected() {
     let h = setup(5_000, 0);
     let id = create(&h, &one_asset(&h, 5_000), START + 100, GRACE);
@@ -4442,6 +4562,7 @@ fn withdraw_after_cancellation_is_rejected() {
     );
     assert_eq!(balance(&h, &h.asset_a, &h.sender), 5_000);
 }
+
 #[test]
 fn milestone_release_emits_standard_settlement_event() {
     use astroid_shared::events::{ESCROW_FUNDS_REFUNDED, ESCROW_FUNDS_RELEASED};
@@ -4467,82 +4588,371 @@ fn milestone_release_emits_standard_settlement_event() {
     assert!(settlement_events(&h, ESCROW_FUNDS_REFUNDED, id).is_empty());
 }
 
+/// Permissionless expiry cleanup for milestone escrows (Issue #606): unlike
+/// every other escrow shape, a milestone escrow had no permissionless path to
+/// reclaim its ledger footprint if the sender/arbiter never called
+/// `cancel_remaining_milestones`. `cleanup_expired_milestones` closes that gap.
 #[cfg(test)]
-mod test {
+mod cleanup_expired_milestones_tests {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Address, Env, vec};
-use ed25519_dalek::{Signer, SigningKey};
-use astroid_shared::errors::{Error, MilestoneError};
-use astroid_shared::types::AssetAmount;
-use astroid_shared::errors::Error as SharedError;
 
     #[test]
-    fn test_escrow_deterministic_error_codes() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let admin = Address::generate(&env);
-        let escrow_id = env.register_contract(None, EscrowContract);
-        let escrow_client = EscrowContractClient::new(&env, &escrow_id);
-        escrow_client.initialize(&admin);
+    fn cleanup_expired_milestones_refunds_unreleased_remainder_and_frees_storage() {
+        let h = setup(10_000, 0);
+        let specs = vec![
+            &h.env,
+            milestone_spec(&h.env, "design", 4_000),
+            milestone_spec(&h.env, "build", 6_000),
+        ];
+        let id = deposit_milestones(&h, 10_000, START + 100, &specs);
+        h.client.release_milestone(&h.arbiter, &id, &0);
+        assert_eq!(balance(&h, &h.asset_a, &h.recipient), 4_000);
 
-        let sender = Address::generate(&env);
-        let recipient = Address::generate(&env);
-        let arbiter = Address::generate(&env);
-        let asset = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
-        escrow_client.approve_token(&admin, &asset);
-
-        let assets = vec![&env, AssetAmount { asset: asset.clone(), amount: 1000 }];
-        let id = escrow_client.create(
-            &sender,
-            &recipient,
-            &arbiter,
-            &assets,
-            &10000,
-            &1000,
-            &None,
-            &vec![&env],
-            &1,
+        // Before the deadline, cleanup is refused.
+        assert_eq!(
+            h.client.try_cleanup_expired_milestones(&id),
+            Err(Ok(Error::EscrowNotExpired))
         );
 
-        // Test EscrowAlreadyClaimed on double release
-        escrow_client.release(&arbiter, &id);
-        let res = escrow_client.try_release(&arbiter, &id);
-        assert_eq!(res, Err(Ok(Error::EscrowAlreadyClaimed)));
+        at(&h, START + 100);
+        h.client.cleanup_expired_milestones(&id);
+
+        // Only the unreleased 6,000 returns to the sender; the 4,000 already
+        // paid to the recipient for the completed milestone stays theirs.
+        assert_eq!(balance(&h, &h.asset_a, &h.sender), 6_000);
+        assert_eq!(balance(&h, &h.asset_a, &h.recipient), 4_000);
+        assert_eq!(balance(&h, &h.asset_a, &h.client.address), 0);
+        assert_eq!(h.client.try_get(&id), Err(Ok(Error::NotFound)));
+        assert_eq!(h.client.try_milestones(&id), Err(Ok(Error::NotFound)));
     }
 
     #[test]
-    fn test_invalid_release_condition_and_not_ready() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let admin = Address::generate(&env);
-        let escrow_id = env.register_contract(None, EscrowContract);
-        let escrow_client = EscrowContractClient::new(&env, &escrow_id);
-        escrow_client.initialize(&admin);
+    fn cleanup_expired_milestones_is_a_pure_storage_reclaim_after_a_prior_cancel() {
+        let h = setup(10_000, 0);
+        let specs = vec![&h.env, milestone_spec(&h.env, "only", 10_000)];
+        let id = deposit_milestones(&h, 10_000, START + 100, &specs);
 
-        let sender = Address::generate(&env);
-        let recipient = Address::generate(&env);
-        let asset = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
-        escrow_client.approve_token(&admin, &asset);
+        at(&h, START + 100);
+        // The sender already settled through the gated path.
+        h.client.cancel_remaining_milestones(&h.sender, &id);
+        assert_eq!(balance(&h, &h.asset_a, &h.sender), 10_000);
 
-        let assets = vec![&env, AssetAmount { asset: asset.clone(), amount: 1000 }];
-        let config = ReleaseConditionConfig {
-            participants: vec![&env],
-            approval_threshold: 1,
-        };
-        let id = escrow_client.create_with_release_condition(
-            &sender,
-            &recipient,
-            &assets,
-            &10000,
-            &1000,
-            &config,
-        );
-
-        let participant = Address::generate(&env);
-        let res = escrow_client.try_approve_release(&id, &participant);
-        assert_eq!(res, Err(Ok(Error::InvalidReleaseCondition)));
-
-        let res_override = escrow_client.try_override_release(&id, &1, &vec![&env]);
-        assert_eq!(res_override, Err(Ok(Error::EscrowNotReady)));
+        // A keeper reclaiming storage afterward must not refund a second time.
+        h.client.cleanup_expired_milestones(&id);
+        assert_eq!(balance(&h, &h.asset_a, &h.sender), 10_000);
+        assert_eq!(balance(&h, &h.asset_a, &h.client.address), 0);
+        assert_eq!(h.client.try_get(&id), Err(Ok(Error::NotFound)));
     }
+
+    #[test]
+    fn cleanup_expired_milestones_rejects_a_non_milestone_escrow() {
+        let h = setup(5_000, 0);
+        let id = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+
+        at(&h, START + 100);
+        assert_eq!(
+            h.client.try_cleanup_expired_milestones(&id),
+            Err(Ok(Error::NotFound))
+        );
+    }
+
+    #[test]
+    fn cleanup_expired_milestones_rejects_a_fully_released_escrow() {
+        let h = setup(5_000, 0);
+        let specs = vec![&h.env, milestone_spec(&h.env, "only", 10_000)];
+        let id = deposit_milestones(&h, 5_000, START + 100, &specs);
+        h.client.release_milestone(&h.arbiter, &id, &0);
+        assert_eq!(h.client.get(&id).state, EscrowState::Released);
+
+        at(&h, START + 100);
+        assert_eq!(
+            h.client.try_cleanup_expired_milestones(&id),
+            Err(Ok(Error::EscrowAlreadySettled))
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #610: standardized error handling for escrow release conditions.
+// Issue #617: explicit ledger-timestamp validation in `claim` and `refund`.
+//
+// Both ask for deterministic, domain-specific errors (not generic codes) on
+// premature release, expired-window release, and double-release/refund, with
+// unit coverage simulating ledger-timestamp progression. The rest of this
+// file already exercises that surface extensively (e.g.
+// `refund_one_second_before_expiry_is_rejected`,
+// `refund_after_expiry_returns_funds_to_the_depositor`,
+// `timelock_cliff_rejects_early_withdraw_and_claims_post_maturity`,
+// `double_refund_is_rejected_without_a_second_payout`,
+// `release_after_refund_is_rejected`); these tests pin each issue's literal
+// acceptance criteria in one place and name the exact shared-error constants
+// the issues ask for.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expired_window_release_reports_the_standardized_expiry_error() {
+    // #610: "calling release after escrow expiration" must fail with the
+    // dedicated `EscrowExpired` / `ESCROW_EXPIRED` code.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE);
+    assert_eq!(
+        h.client.try_release(&h.arbiter, &id, &5_000),
+        Err(Ok(Error::EscrowExpired))
+    );
+    assert_eq!(Error::EscrowExpired, astroid_shared::errors::ESCROW_EXPIRED);
+    assert_eq!(Error::EscrowExpired as u32, 80);
+}
+
+#[test]
+fn double_release_is_rejected_with_an_explicit_state_error() {
+    // #610: "double-release attempts" must fail deterministically rather than
+    // silently moving funds twice.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE - 1);
+    h.client.release(&h.arbiter, &id, &5_000);
+    assert_eq!(
+        h.client.try_release(&h.arbiter, &id, &1),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+#[test]
+fn claim_entrypoint_validates_the_ledger_timestamp_before_and_after_maturity() {
+    // #617 acceptance criterion: "Add explicit ledger timestamp validation in
+    // `claim` ... within `contracts/escrow/src/lib.rs`", with coverage
+    // "simulating time progression via ledger bumps to verify successful
+    // claims after maturity and rejected claims before maturity."
+    let h = setup(10_000, 0);
+    let unlock_time = START + 1_000;
+    let id = h.client.create_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &one_asset(&h, 10_000),
+        &unlock_time,
+        &String::from_str(&h.env, "issue-617 claim"),
+    );
+
+    at(&h, unlock_time - 1);
+    assert_eq!(
+        h.client.try_claim(&h.recipient, &id),
+        Err(Ok(astroid_shared::errors::ESCROW_NOT_READY))
+    );
+
+    at(&h, unlock_time);
+    assert_eq!(h.client.claim(&h.recipient, &id), 10_000);
+    assert_eq!(h.client.get(&id).state, EscrowState::Released);
+}
+
+#[test]
+fn refund_entrypoint_validates_the_ledger_timestamp_before_and_after_expiry() {
+    // #617 acceptance criterion: "Add explicit ledger timestamp validation in
+    // `claim` and `refund` entrypoints", exercised here against `refund`.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE - 1);
+    assert_eq!(
+        h.client.try_refund(&h.sender, &id),
+        Err(Ok(astroid_shared::errors::ESCROW_NOT_READY))
+    );
+
+    at(&h, DEADLINE + 1);
+    h.client.refund(&h.sender, &id);
+    assert_eq!(h.client.get(&id).state, EscrowState::Refunded);
+    assert_eq!(balances(&h), (5_000, 0, 0));
+}
+
+#[test]
+fn issue_655_named_error_codes_are_what_the_escrow_returns() {
+    use astroid_shared::errors::{
+        ESCROW_ALREADY_CLAIMED, ESCROW_NOT_READY, INVALID_RELEASE_CONDITION,
+    };
+    // The named constants are aliases: their numeric codes are frozen.
+    assert_eq!(ESCROW_NOT_READY as u32, 81);
+    assert_eq!(ESCROW_ALREADY_CLAIMED as u32, 87);
+    assert_eq!(INVALID_RELEASE_CONDITION as u32, 64);
+
+    // Invalid release condition: a threshold with no participants.
+    let h = setup(5_000, 0);
+    assert_eq!(
+        h.client
+            .try_create_with_release_condition(&release_condition_config(
+                &h,
+                &one_asset(&h, 1_000),
+                &Vec::new(&h.env),
+                1,
+                START + 10_000,
+            )),
+        Err(Ok(INVALID_RELEASE_CONDITION))
+    );
+
+    // Premature refund is ESCROW_NOT_READY; refund_expired on a settled
+    // escrow is ESCROW_ALREADY_CLAIMED.
+    let id = create(&h, &one_asset(&h, 2_000), DEADLINE, 0);
+    at(&h, DEADLINE - 1);
+    assert_eq!(
+        h.client.try_refund(&h.sender, &id),
+        Err(Ok(ESCROW_NOT_READY))
+    );
+    at(&h, DEADLINE + 1);
+    h.client.refund(&h.sender, &id);
+    assert_eq!(
+        h.client.try_refund_expired(&id),
+        Err(Ok(ESCROW_ALREADY_CLAIMED))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #668: one creation / funding event schema on every path
+// ---------------------------------------------------------------------------
+
+/// Data of every event this contract published in the last invocation whose
+/// topics are exactly `topics`.
+fn data_of<T: IntoVal<Env, Vec<Val>>>(h: &Harness, topics: T) -> std::vec::Vec<Val> {
+    let want: Vec<Val> = topics.into_val(&h.env);
+    h.env
+        .events()
+        .all()
+        .iter()
+        .filter(|(contract, t, _)| *contract == h.client.address && *t == want)
+        .map(|(_, _, data)| data)
+        .collect()
+}
+
+/// Asserts the standardized creation events of the last call: one
+/// `("escrow", "created", id)` event carrying `(sender, recipient, assets,
+/// deadline)`, one typed `EscrowCreated`, and (when `funded` is `Some`) one
+/// `("escrow", "funded", id)` event carrying `(sender, amount)`.
+fn assert_creation_events(
+    h: &Harness,
+    id: u64,
+    assets: &Vec<AssetAmount>,
+    deadline: u64,
+    funded: Option<i128>,
+) {
+    use soroban_sdk::TryFromVal;
+    let created = data_of(h, (symbol_short!("escrow"), symbol_short!("created"), id));
+    assert_eq!(created.len(), 1, "exactly one created event");
+    let got = <(Address, Address, Vec<AssetAmount>, u64)>::try_from_val(&h.env, &created[0])
+        .expect("created payload decodes");
+    assert_eq!(
+        got,
+        (
+            h.sender.clone(),
+            h.recipient.clone(),
+            assets.clone(),
+            deadline
+        )
+    );
+
+    let typed = data_of(h, (Symbol::new(&h.env, "EscrowCreated"),));
+    assert_eq!(typed.len(), 1, "exactly one typed EscrowCreated event");
+    let got = <(u64, Address, Address, Vec<AssetAmount>, u64)>::try_from_val(&h.env, &typed[0])
+        .expect("typed payload decodes");
+    assert_eq!(
+        got,
+        (
+            id,
+            h.sender.clone(),
+            h.recipient.clone(),
+            assets.clone(),
+            deadline
+        )
+    );
+
+    let fund = data_of(h, (symbol_short!("escrow"), symbol_short!("funded"), id));
+    match funded {
+        Some(amount) => {
+            assert_eq!(fund.len(), 1, "exactly one funded event");
+            let got = <(Address, i128)>::try_from_val(&h.env, &fund[0]).expect("funded decodes");
+            assert_eq!(got, (h.sender.clone(), amount));
+        }
+        None => assert!(fund.is_empty(), "no funded event before funding"),
+    }
+}
+
+#[test]
+fn create_emits_standard_created_and_funded_events() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let id = create(&h, &assets, START + 86_400, 0);
+    assert_creation_events(&h, id, &assets, START + 86_400, Some(10_000));
+}
+
+#[test]
+fn create_timelock_emits_the_same_created_schema_as_create() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let unlock = START + 1_000;
+    let id = h.client.create_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &unlock,
+        &String::from_str(&h.env, "tl"),
+    );
+    assert_creation_events(&h, id, &assets, unlock, Some(10_000));
+}
+
+#[test]
+fn create_scheduled_emits_the_same_created_schema_as_create() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let end = START + 1_000;
+    let schedule = ReleaseSchedule {
+        release_type: ReleaseType::Linear,
+        start_time: START,
+        cliff_time: START,
+        end_time: end,
+    };
+    let id = h.client.create_scheduled(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &schedule,
+        &end,
+        &String::from_str(&h.env, "sched"),
+    );
+    assert_creation_events(&h, id, &assets, end, Some(10_000));
+}
+
+#[test]
+fn initialize_then_fund_emits_created_once_and_funded_on_fund() {
+    use soroban_sdk::TryFromVal;
+    let h = setup(5_000, 0);
+    let assets = one_asset(&h, 5_000);
+    let unlock = START + 500;
+    let id = h.client.initialize_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &unlock,
+        &0,
+        &String::from_str(&h.env, "unfunded"),
+    );
+    assert_creation_events(&h, id, &assets, unlock, None);
+
+    h.client.fund(&h.sender, &id);
+    let fund = data_of(&h, (symbol_short!("escrow"), symbol_short!("funded"), id));
+    assert_eq!(fund.len(), 1);
+    let got = <(Address, i128)>::try_from_val(&h.env, &fund[0]).expect("funded decodes");
+    assert_eq!(got, (h.sender.clone(), 5_000_i128));
+    // Funding is not a second creation: the events seen so far still hold the
+    // single created / EscrowCreated pair from initialize_timelock.
+    assert_eq!(
+        data_of(&h, (symbol_short!("escrow"), symbol_short!("created"), id)).len(),
+        1
+    );
+    assert_eq!(
+        data_of(&h, (Symbol::new(&h.env, "EscrowCreated"),)).len(),
+        1
+    );
 }
