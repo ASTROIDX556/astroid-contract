@@ -1,52 +1,79 @@
-use astroid_policy::PolicyContractClient;
-use astroid_treasury::TreasuryContractClient;
-use astroid_wallet::WalletContractClient;
-use soroban_sdk::{token, Address, Env, IntoVal, Symbol};
+//! End-to-end wallet -> policy enforcement flow (Issue #658).
+//!
+//! Deploys the real registry, policy and wallet contracts and drives an agent
+//! transfer through the wallet: a spend within the policy cap moves funds, a
+//! spend over the cap is refused with `PolicyDenied` and moves nothing.
+
+use astroid_policy::{PolicyContract, PolicyContractClient};
+use astroid_registry::{RegistryContract, RegistryContractClient};
+use astroid_shared::errors::Error;
+use astroid_shared::types::ModuleKind;
+use astroid_wallet::access::Role;
+use astroid_wallet::{WalletContract, WalletContractClient};
+use soroban_sdk::testutils::Address as _;
+use soroban_sdk::{token, Address, BytesN, Env, String};
+
+const ORG: &str = "acme";
+const POLICY_ID: &str = "enforce";
+const CAP: i128 = 10_000;
 
 #[test]
-fn test_wallet_to_policy_enforcement_flow() {
+fn wallet_enforces_the_policy_cap_on_agent_transfers() {
     let env = Env::default();
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
+    let org_owner = Address::generate(&env);
     let agent = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let org = String::from_str(&env, ORG);
 
-    // Deploy Token
+    let registry_id = env.register_contract(None, RegistryContract);
+    let registry = RegistryContractClient::new(&env, &registry_id);
+    registry.initialize(&admin);
+    registry.register_org(&admin, &org, &org_owner);
+
+    let policy_addr = env.register_contract(None, PolicyContract);
+    let wallet_addr = env.register_contract(None, WalletContract);
+    registry.register_module(&org_owner, &org, &ModuleKind::Policy, &policy_addr);
+    registry.register_module(&org_owner, &org, &ModuleKind::Wallet, &wallet_addr);
+
+    let policy = PolicyContractClient::new(&env, &registry.lookup(&org, &ModuleKind::Policy));
+    let wallet = WalletContractClient::new(&env, &registry.lookup(&org, &ModuleKind::Wallet));
+    policy.initialize();
+    wallet.initialize(&admin);
+    wallet.set_policy(&admin, &policy.address);
+
     let token_admin = Address::generate(&env);
-    let token_contract = env.register_stellar_asset_contract(token_admin.clone());
-    let token_client = token::Client::new(&env, &token_contract);
-
-    // Deploy Treasury
-    let treasury_id = env.register_contract(None, astroid_treasury::TreasuryContract);
-    let treasury_client = TreasuryContractClient::new(&env, &treasury_id);
-    treasury_client.initialize(&admin, &token_contract);
-
-    // Deploy Policy
-    let policy_id = env.register_contract(None, astroid_policy::PolicyContract);
-    let policy_client = PolicyContractClient::new(&env, &policy_id);
-    policy_client.initialize();
-
-    // Deploy Wallet
-    let wallet_id = env.register_contract(None, astroid_wallet::WalletContract);
-    let wallet_client = WalletContractClient::new(&env, &wallet_id);
-    wallet_client.initialize(&admin);
-
-    // Fund Treasury
-    token_client.mint(&admin, &1_000_000_000i128);
-    token_client.transfer(&admin, &treasury_id, &500_000_000i128);
-
-    // Successful spend within policy limit
-    let recipient = Address::generate(&env);
-    let spend_amount = 50_000_000i128;
-    wallet_client.execute_spend(&agent, &recipient, &token_contract, &spend_amount);
-    assert_eq!(token_client.balance(&recipient), spend_amount);
-
-    // Exceed policy limit -> should result in POLICY_DENIED or error
-    let excessive_amount = 200_000_000i128;
-    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
-        &wallet_id,
-        &Symbol::new(&env, "execute_spend"),
-        (&agent, &recipient, &token_contract, &excessive_amount).into_val(&env),
+    let asset = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    policy.register_policy(
+        &admin,
+        &String::from_str(&env, POLICY_ID),
+        &BytesN::from_array(&env, &[7u8; 32]),
+        &CAP,
+        &None,
+        &Some(asset.clone()),
+        &0u64,
+        &None,
     );
-    assert!(res.is_err());
+
+    let wallet_id = wallet.create_wallet(&org_owner);
+    wallet.grant_role(&org_owner, &wallet_id, &agent, &Role::Agent);
+    token::StellarAssetClient::new(&env, &asset).mint(&org_owner, &(CAP * 4));
+    wallet.deposit(&wallet_id, &org_owner, &asset, &(CAP * 4));
+
+    let merchant_balance = || token::TokenClient::new(&env, &asset).balance(&merchant);
+
+    // Within the cap: the transfer succeeds and funds move.
+    wallet.transfer(&agent, &wallet_id, &merchant, &asset, &CAP);
+    assert_eq!(merchant_balance(), CAP);
+    assert_eq!(wallet.balance(&wallet_id, &asset), CAP * 3);
+
+    // Over the cap: refused by the policy, nothing moves.
+    let res = wallet.try_transfer(&agent, &wallet_id, &merchant, &asset, &(CAP + 1));
+    assert_eq!(res, Err(Ok(Error::PolicyDenied)));
+    assert_eq!(merchant_balance(), CAP);
+    assert_eq!(wallet.balance(&wallet_id, &asset), CAP * 3);
 }

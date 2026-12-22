@@ -13,7 +13,6 @@ use soroban_sdk::{
     String, Symbol, Val, Vec,
 };
 
-
 /// Assert that the canonical `ContractEvent` with the given variant symbol was
 /// published during the test (single-topic event = the variant name).
 fn assert_event(env: &Env, variant: &str) {
@@ -147,6 +146,8 @@ fn register_version_zero_fails() {
     let res = client.try_register_version(&admin, &ModuleKind::Wallet, &0, &addr, &h);
     assert_eq!(res, Err(Ok(Error::InvalidInput)));
 }
+
+// --- Version registration: auth, hash integrity, immutability (Issue #217) ---
 
 /// Approve `[seed; 32]` for `kind` and return it.
 fn approved_hash(
@@ -682,6 +683,10 @@ fn standard_events_emitted() {
     assert_event(&env, "RegistryFrozen");
 }
 
+// ---------------------------------------------------------------------------
+// Role-based permission delegation
+// ---------------------------------------------------------------------------
+
 /// A registry with one registered organization, returning the org slug and its
 /// owner alongside the usual handles.
 fn setup_org() -> (
@@ -979,6 +984,8 @@ fn frozen_registry_blocks_grants_and_delegated_writes() {
     assert_eq!(client.get_role(&org, &delegate), None);
 }
 
+// --- registry-gated upgrades ---
+
 /// Two independent registry instances: `registry` plays the protocol registry
 /// that authorizes implementations, `member` plays a contract being upgraded
 /// (every member contract carries the same three upgrade entrypoints).
@@ -1148,6 +1155,8 @@ fn uninitialized_registry_cannot_bootstrap_the_upgrade_authority() {
         Err(Ok(Error::Unauthorized))
     );
 }
+
+// --- Batch lookup (Issue #228) ---
 
 fn module_id(env: &Env, org: &str, kind: ModuleKind) -> ModuleId {
     ModuleId {
@@ -1421,6 +1430,16 @@ fn batch_extends_ttl_exactly_like_lookup() {
     assert_eq!(ttl(ModuleKind::Policy), PERSISTENT_BUMP_AMOUNT);
 }
 
+// ---------------------------------------------------------------------------
+// Deterministic error codes
+//
+// Every failure below must surface as a specific `Error` variant, never as a
+// generic code and never as a host trap, so an off-chain consumer can branch on
+// it. The three groups mirror the classes the protocol promises to keep
+// distinct: out-of-bounds / invalid input, unauthorized callers, and frozen
+// (lifecycle) refusals.
+// ---------------------------------------------------------------------------
+
 /// A registry that was registered but never `initialize`d, so the guards that
 /// read instance storage report `NotInitialized` instead of panicking.
 fn uninitialized() -> (Env, RegistryContractClient<'static>) {
@@ -1674,6 +1693,17 @@ fn unapproved_wasm_cannot_be_removed() {
     let res = client.try_remove_approved_wasm(&admin, &ModuleKind::Wallet, &hash(&env, 7));
     assert_eq!(res, Err(Ok(Error::NotFound)));
 }
+
+// ---------------------------------------------------------------------------
+// Upgrade-map storage-read optimization (Issue #319)
+//
+// Persistent reads dominate gas. `get_versions_batch` must minimize them by
+// caching the first read of each distinct (kind, version) — including `None`
+// for a missing key — and serving duplicates from an in-memory `Vec` bounded
+// by `MAX_REGISTRY_BATCH`. The same read-once, TTL-once semantics as
+// `get_version` must hold: a distinct key's TTL is extended once per
+// invocation when the record exists and never for a missing key. Overall fee
+// and TTL extended only once.
 
 fn versions_batch(
     env: &Env,
@@ -2082,6 +2112,15 @@ fn versions_batch_circular_upgrade_paths_do_not_loop() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Issue #240: consolidated upgrade-map storage layout.
+//
+// `Version` (address) and `VersionWasm` (hash) were two persistent entries per
+// version. They are now one `VersionRecord`. These tests pin the new layout,
+// the fallback that keeps pre-consolidation entries readable, and the storage
+// access patterns the consolidation was meant to improve.
+// ---------------------------------------------------------------------------
+
 /// Whether the contract holds a persistent entry under `key`.
 fn has_entry(env: &Env, client: &RegistryContractClient, key: &DataKey) -> bool {
     env.as_contract(&client.address, || env.storage().persistent().has(key))
@@ -2279,6 +2318,16 @@ fn versions_batch_cost_scales_with_distinct_keys_not_requested_entries() {
     assert_eq!(dup, all_some);
     assert_eq!(all, all_some);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #249: upgrade path validation and version compatibility.
+//
+// The version map publishes immutable `(kind, version)` records; an organization
+// reaches one of them by moving a module pointer, which is what
+// `upgrade_module` does. These tests pin the whole path: what a valid upgrade
+// looks like, every way an invalid target is refused, and the invariant that
+// makes the path acyclic — a module's version sequence only ever increases.
+// ---------------------------------------------------------------------------
 
 /// A contract address to publish as a version's implementation: the upgrade path
 /// refuses to point a module at anything that is not a contract, so a target
@@ -3079,6 +3128,17 @@ fn modules_registered_before_this_feature_still_upgrade() {
     assert_eq!(h.client.get_version(&ModuleKind::Wallet, &2), h.v2);
 }
 
+// ---------------------------------------------------------------------------
+// Versioned registration (Issue #287)
+//
+// `register_module` takes an address from the caller, so it can point a module
+// at code the registry never published or approved. `register_module_version`
+// resolves the address from the immutable version record instead and advances
+// the pin with it, so a module can be brought up on a published version without
+// an address ever crossing the boundary — and the upgrade path stays monotonic
+// even when it is driven through registration rather than `upgrade_module`.
+// ---------------------------------------------------------------------------
+
 /// Whether the canonical `ContractEvent` with this variant symbol was published
 /// during the test.
 fn has_event(env: &Env, variant: &str) -> bool {
@@ -3333,6 +3393,10 @@ fn versioned_registration_agrees_with_the_upgrade_validation() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Multi-admin and multisig authorization checks (Issue #224)
+// ---------------------------------------------------------------------------
+
 #[test]
 fn multi_admin_add_remove_and_get_admins() {
     let (env, client, admin1) = setup();
@@ -3555,24 +3619,27 @@ fn multi_admin_and_multisig_contract_upgrade_authorization() {
     let h1 = hash(&h.env, 201);
     let h2 = hash(&h.env, 202);
 
-    // Stranger attempting upgrade is rejected with Unauthorized at Gate 1
+    // While a multisig governance contract is configured, any non-multisig caller
+    // (stranger or direct admin) is rejected at Gate 1 with UnauthorizedUpgrade (#589).
     assert_eq!(
         h.member.try_upgrade(&stranger, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
-    // Admin2 is authorized at Gate 1; if hash is unapproved, rejected with Unauthorized
     assert_eq!(
         h.member.try_upgrade(&admin2, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
-    // Member approves Wasm hash for Organization
+    // Member approves Wasm hash for Organization via admin2
     h.member
         .add_approved_wasm(&admin2, &ModuleKind::Organization, &h1);
 
-    // Admin2 passes Gate 1 (auth and approval); fails at Gate 2 (NotFound in version map)
-    assert_eq!(h.member.try_upgrade(&admin2, &h1), Err(Ok(Error::NotFound)));
+    // Even with an approved hash, direct admin2 upgrade is rejected while multisig is set
+    assert_eq!(
+        h.member.try_upgrade(&admin2, &h1),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
 
     // Multisig passes Gate 1: if hash unapproved, Unauthorized
     assert_eq!(
@@ -3590,17 +3657,22 @@ fn multi_admin_and_multisig_contract_upgrade_authorization() {
         Err(Ok(Error::NotFound))
     );
 
-    // Removing admin2 revokes their upgrade authorization; fails at Gate 1 even for approved hash
+    // Removing admin2 keeps them rejected while multisig is still configured
     h.member.remove_admin(&h.admin, &admin2);
     assert_eq!(
         h.member.try_upgrade(&admin2, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
     // Removing multisig revokes multisig upgrade authorization
     h.member.remove_multisig(&h.admin);
     assert_eq!(
         h.member.try_upgrade(&multisig, &h2),
+        Err(Ok(Error::Unauthorized))
+    );
+    // And removed admin2 remains unauthorized even after multisig is removed
+    assert_eq!(
+        h.member.try_upgrade(&admin2, &h1),
         Err(Ok(Error::Unauthorized))
     );
 }
@@ -3657,6 +3729,10 @@ fn multi_admin_and_multisig_module_upgrade_authorization() {
     );
     assert_eq!(client.lookup(&org, &ModuleKind::Wallet), mod_v3);
 }
+
+// ---------------------------------------------------------------------------
+// Module address resolution & owner-restricted upgrade routing (Issue #476)
+// ---------------------------------------------------------------------------
 
 #[test]
 fn latest_verified_skips_revoked_versions() {
@@ -3914,11 +3990,14 @@ fn registry_self_upgrade_refuses_a_zero_wasm_hash() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Issue #493 — standardized event emission through shared/events.rs.
+// ---------------------------------------------------------------------------
+
 #[test]
 fn org_registration_emits_canonical_category_action_subject_topics() {
     use astroid_shared::events::topic;
     use soroban_sdk::TryFromVal;
-use astroid_interfaces::WalletModuleUpgradeHookInterface;
     let (env, client, admin) = setup();
     let org = String::from_str(&env, "acme");
     let owner = Address::generate(&env);
@@ -3935,6 +4014,10 @@ use astroid_interfaces::WalletModuleUpgradeHookInterface;
     });
     assert!(found, "expected (org, register, org_id) -> owner");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #500: upgrade path validation, version checks and interface verification
+// ---------------------------------------------------------------------------
 
 /// A contract that serves the wallet surface (`is_paused`), i.e. what a version
 /// bound to [`ModuleKind::Wallet`] is expected to implement.
@@ -4103,6 +4186,12 @@ fn interface_check_rejects_a_contract_serving_another_surface() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Issue #452: wallet module upgrade hook
+// ---------------------------------------------------------------------------
+
+use astroid_interfaces::WalletModuleUpgradeHookInterface;
+
 #[contract]
 pub struct MockWalletUpgradeHook;
 
@@ -4178,6 +4267,14 @@ fn wallet_upgrade_hook_admin_auth_and_interface_validation() {
     client.register_module(&owner, &org, &ModuleKind::Wallet, &invalid_wallet);
     assert_eq!(client.lookup(&org, &ModuleKind::Wallet), invalid_wallet);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #445: owner-authorized version validation and rollback protection.
+//
+// The pre-flight reads the pin from the registry (never from the caller), so a
+// downgrade cannot be laundered through a forged "current version". A refused
+// step returns a deterministic code and writes/emits nothing.
+// ---------------------------------------------------------------------------
 
 #[test]
 fn owner_preflight_accepts_strictly_forward_version_steps() {
@@ -4270,27 +4367,247 @@ fn preflight_on_an_unknown_organization_is_not_found() {
         Err(Ok(Error::NotFound))
     );
 }
+
 #[test]
-fn test_storage_ttl_extension() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let contract_id = env.register_contract(None, RegistryContract);
-    let client = RegistryContractClient::new(&env, &contract_id);
-    client.initialize(&admin);
+fn validate_upgrade_enforces_wallet_upgrade_hook() {
+    let h = setup_path();
+    let hook_id = h.env.register_contract(None, MockWalletUpgradeHook);
+    h.client.set_wallet_upgrade_hook(&h.admin, &hook_id);
 
-    let org = String::from_str(&env, "testorg");
+    // Target v2 passes when not flagged invalid
+    assert_eq!(
+        h.client.validate_upgrade(&h.org, &ModuleKind::Wallet, &2),
+        h.v2
+    );
+
+    // Flag v2 as invalid on the hook: preflight validate_upgrade must reject it
+    // with the exact same error code upgrade_module reports
+    MockWalletUpgradeHook::mark_invalid(&h.env, &hook_id, &h.v2);
+    assert_eq!(
+        h.client
+            .try_validate_upgrade(&h.org, &ModuleKind::Wallet, &2),
+        Err(Ok(Error::InvalidUpgradeAddress))
+    );
+    assert_eq!(
+        h.client
+            .try_upgrade_module(&h.owner, &h.org, &ModuleKind::Wallet, &2),
+        Err(Ok(Error::InvalidUpgradeAddress))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #586: persistent storage TTL extension on registry reads/writes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persistent_storage_ttl_is_extended_during_core_registry_reads() {
+    use astroid_shared::constants::{PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD};
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let h = setup_path();
+    let contract_id = h.client.address.clone();
+    let module_key = DataKey::Module(h.org.clone(), ModuleKind::Wallet);
+    let org_key = DataKey::Org(h.org.clone());
+
+    // Advance ledger past the lifetime threshold so entries drop below threshold
+    // and would expire if not extended.
+    let advance = PERSISTENT_BUMP_AMOUNT - PERSISTENT_LIFETIME_THRESHOLD + 100;
+    h.env.ledger().with_mut(|l| l.sequence_number += advance);
+
+    let ttl_before = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&module_key)
+    });
+    assert!(ttl_before <= PERSISTENT_LIFETIME_THRESHOLD);
+
+    // Core read refreshes the module persistent TTL.
+    let resolved = h.client.get_module_address(&h.org, &ModuleKind::Wallet);
+    assert_eq!(resolved, h.v1);
+
+    let ttl_after = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&module_key)
+    });
+    assert!(
+        ttl_after >= PERSISTENT_BUMP_AMOUNT,
+        "expected module TTL >= {PERSISTENT_BUMP_AMOUNT}, got {ttl_after}"
+    );
+
+    // Role lookup refreshes the org persistent TTL.
+    let _ = h.client.get_role(&h.org, &h.owner);
+    let org_ttl_after = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&org_key)
+    });
+    assert!(
+        org_ttl_after >= PERSISTENT_BUMP_AMOUNT,
+        "expected org TTL >= {PERSISTENT_BUMP_AMOUNT}, got {org_ttl_after}"
+    );
+}
+
+#[test]
+fn registry_upgrade_requires_registered_multisig_caller_589() {
+    let (env, client, admin) = setup();
+    let multisig = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let target_hash = hash(&env, 77);
+
+    // Configure upgrade authority and approve target wasm for Organization.
+    client.set_upgrade_authority(&admin, &admin, &client.address);
+    client.add_approved_wasm(&admin, &ModuleKind::Organization, &target_hash);
+
+    // Register designated multisig governance contract.
+    client.set_multisig(&admin, &multisig);
+    assert_eq!(client.get_multisig(), Some(multisig.clone()));
+
+    // Direct owner/admin invocation is rejected with UnauthorizedUpgrade.
+    assert_eq!(
+        client.try_upgrade(&admin, &target_hash),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
+
+    // Stranger invocation is also rejected with UnauthorizedUpgrade.
+    assert_eq!(
+        client.try_upgrade(&stranger, &target_hash),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
+
+    // Multisig caller passes Gate 1 (authorization) and proceeds to Gate 2
+    // (version map lookup -> NotFound when no Organization version is published yet,
+    // proving authorization succeeded for multisig).
+    assert_eq!(
+        client.try_upgrade(&multisig, &target_hash),
+        Err(Ok(Error::NotFound))
+    );
+}
+
+#[test]
+fn registry_double_initialization_rejected() {
+    let (_env, client, admin) = setup();
+    let res = client.try_initialize(&admin);
+    assert_eq!(res, Err(Ok(Error::AlreadyInitialized)));
+}
+
+fn zero_account(env: &Env) -> Address {
+    Address::from_string(&String::from_str(
+        env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ))
+}
+
+fn zero_contract(env: &Env) -> Address {
+    Address::from_string(&String::from_str(
+        env,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+    ))
+}
+
+#[test]
+fn register_org_rejects_zero_owner() {
+    let (env, client, admin) = setup();
+    let org = String::from_str(&env, "acme");
+    for zero in [zero_account(&env), zero_contract(&env)] {
+        assert_eq!(
+            client.try_register_org(&admin, &org, &zero),
+            Err(Ok(Error::InvalidAddress))
+        );
+    }
+    assert_eq!(client.try_get_org_owner(&org), Err(Ok(Error::NotFound)));
+}
+
+#[test]
+fn set_org_owner_rejects_zero_owner() {
+    let (env, client, _admin, org, owner) = setup_org();
+    for zero in [zero_account(&env), zero_contract(&env)] {
+        assert_eq!(
+            client.try_set_org_owner(&owner, &org, &zero),
+            Err(Ok(Error::InvalidAddress))
+        );
+    }
+    assert_eq!(client.get_org_owner(&org), owner);
+}
+
+#[test]
+fn grant_role_rejects_zero_account() {
+    let (env, client, _admin, org, owner) = setup_org();
+    let zero = zero_account(&env);
+    assert_eq!(
+        client.try_grant_role(&owner, &org, &zero, &RegistryRole::PolicyManager),
+        Err(Ok(Error::InvalidAddress))
+    );
+    assert_eq!(client.get_role(&org, &zero), None);
+}
+
+#[test]
+fn register_module_rejects_zero_contract() {
+    let (env, client, _admin, org, owner) = setup_org();
+    assert_eq!(
+        client.try_register_module(&owner, &org, &ModuleKind::Policy, &zero_contract(&env)),
+        Err(Ok(Error::InvalidAddress))
+    );
+}
+
+#[test]
+fn register_org_rejects_duplicate_and_non_admin() {
+    let (env, client, admin, org, _owner) = setup_org();
+    let other = Address::generate(&env);
+    assert_eq!(
+        client.try_register_org(&admin, &org, &other),
+        Err(Ok(Error::AlreadyExists))
+    );
+    let org2 = String::from_str(&env, "other");
+    assert_eq!(
+        client.try_register_org(&other, &org2, &other),
+        Err(Ok(Error::Unauthorized))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #609: exhaustive RBAC unit tests — unauthorized mutation attempts,
+// admin key rotation, and invalid/duplicate module registrations.
+//
+// The suite above already covers this surface extensively (e.g.
+// `non_admin_cannot_register_org`, `admin_rotation`, `only_the_current_admin_can_rotate_the_authority`,
+// `register_org_rejects_duplicate_and_non_admin`, `register_module_rejects_zero_contract`,
+// `unauthorized_accounts_are_rejected`, `unauthorized_upgrade_attempts_are_rejected`); this
+// test pins the issue's literal acceptance criteria (unauthorized mutation,
+// a rotated admin's old key losing authority, and duplicate module
+// registration) together in one place.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rbac_unauthorized_mutation_rotation_and_duplicate_module_are_all_rejected() {
+    let (env, client, admin) = setup();
+    let org = String::from_str(&env, "acme");
     let owner = Address::generate(&env);
-    let kind = ModuleKind::Wallet;
-    let version = 1;
     client.register_org(&admin, &org, &owner);
-    client.register_module(&owner, &org, &kind, &Address::generate(&env), &version);
 
-    let key = DataKey::Module(org.clone(), kind);
-    let ttl_before = env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key));
-    
-    client.get_module_address(&org, &kind);
+    // Unauthorized mutation attempt: a non-owner, non-admin caller cannot
+    // register a module for someone else's org.
+    let intruder = Address::generate(&env);
+    let module_addr = env.register_contract(None, RegistryContract);
+    assert_eq!(
+        client.try_register_module(&intruder, &org, &ModuleKind::Treasury, &module_addr),
+        Err(Ok(Error::Unauthorized))
+    );
 
-    let ttl_after = env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key));
-    assert!(ttl_after > ttl_before);
+    // The rightful owner succeeds.
+    client.register_module(&owner, &org, &ModuleKind::Treasury, &module_addr);
+
+    // Invalid/duplicate module registration: registering the same org+kind
+    // pair again fails deterministically.
+    assert_eq!(
+        client.try_register_module(&owner, &org, &ModuleKind::Treasury, &module_addr),
+        Err(Ok(Error::ModuleAlreadyRegistered))
+    );
+
+    // Admin key rotation: after the admin is rotated, the old admin can no
+    // longer perform admin-gated actions, and the new admin can.
+    let new_admin = Address::generate(&env);
+    client.set_admin(&admin, &new_admin);
+
+    let org2 = String::from_str(&env, "beta");
+    let owner2 = Address::generate(&env);
+    assert_eq!(
+        client.try_register_org(&admin, &org2, &owner2),
+        Err(Ok(Error::Unauthorized))
+    );
+    client.register_org(&new_admin, &org2, &owner2);
 }

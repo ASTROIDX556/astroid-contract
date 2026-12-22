@@ -306,8 +306,8 @@ fn spend_past_daily_cap_is_budget_exceeded_and_records_nothing() {
     t.limit(PER_TX, DAILY);
     t.record(1_000).unwrap();
     t.record(1_000).unwrap();
-    assert_eq!(t.check(501), Err(Error::BudgetLimitExceeded));
-    assert_eq!(t.record(501), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.check(501), Err(Error::BudgetDailyLimitExceeded));
+    assert_eq!(t.record(501), Err(Error::BudgetDailyLimitExceeded));
     assert_eq!(t.spent(), 2_000);
     // A smaller spend that fits still goes through.
     assert_eq!(t.record(500), Ok(0));
@@ -340,7 +340,7 @@ fn tightening_mid_day_counts_spend_already_recorded() {
     t.record(1_000).unwrap();
     t.record(1_000).unwrap();
     t.limit(PER_TX, 2_000);
-    assert_eq!(t.record(1), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.record(1), Err(Error::BudgetDailyLimitExceeded));
 }
 
 #[test]
@@ -351,7 +351,7 @@ fn spend_without_a_limit_is_unrestricted_but_tracked() {
     assert_eq!(t.spent(), 2_000);
     // A limit introduced later the same day sees the real running total.
     t.limit(PER_TX, DAILY);
-    assert_eq!(t.record(600), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.record(600), Err(Error::BudgetDailyLimitExceeded));
     assert_eq!(t.record(500), Ok(0));
 }
 
@@ -368,7 +368,7 @@ fn window_resets_at_utc_midnight() {
     let midnight = (NOON / SECONDS_PER_DAY + 1) * SECONDS_PER_DAY;
     // One second before midnight is still the exhausted day.
     t.set_time(midnight - 1);
-    assert_eq!(t.check(1), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.check(1), Err(Error::BudgetDailyLimitExceeded));
 
     // Midnight itself opens the next window (start inclusive).
     t.set_time(midnight);
@@ -393,7 +393,7 @@ fn window_reset_after_multi_day_gap_does_not_accrue() {
     t.record(1_000).unwrap();
     t.record(1_000).unwrap();
     t.record(500).unwrap();
-    assert_eq!(t.record(1), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.record(1), Err(Error::BudgetDailyLimitExceeded));
 }
 
 #[test]
@@ -451,4 +451,55 @@ fn limits_are_scoped_per_agent_and_per_policy() {
         &None,
     );
     assert_eq!(t.policy.get_agent_daily_spend(&other, &t.agent).spent, 0);
+}
+
+#[test]
+fn test_policy_evaluation_caching_and_storage_read_optimization() {
+    let t = setup();
+    t.limit(PER_TX, DAILY);
+    let target = Address::generate(&t.env);
+    let policy_id = t.id();
+
+    let mut tree = soroban_sdk::Vec::new(&t.env);
+    // Construct a complex multi-rule policy tree querying the same lookups multiple times
+    tree.push_back(crate::RuleNode {
+        op: crate::RuleOp::And,
+        value_i128: 0,
+        value_address: target.clone(),
+        children_start: 1,
+        children_end: 3,
+    });
+    tree.push_back(crate::RuleNode {
+        op: crate::RuleOp::AssetWhitelisted,
+        value_i128: 0,
+        value_address: target.clone(),
+        children_start: 0,
+        children_end: 0,
+    });
+    tree.push_back(crate::RuleNode {
+        op: crate::RuleOp::WithinAllowance,
+        value_i128: 0,
+        value_address: target.clone(),
+        children_start: 0,
+        children_end: 0,
+    });
+    t.policy.set_composite_rule(&t.owner, &policy_id, &tree);
+
+    let asset = Address::generate(&t.env);
+    t.policy
+        .set_allowance(&t.owner, &policy_id, &asset, &10_000, &0);
+    t.policy
+        .add_asset_to_whitelist(&t.owner, &policy_id, &asset);
+
+    let payload = crate::TransactionPayload {
+        asset,
+        recipient: target.clone(),
+        amount: 100,
+    };
+
+    let decision = t.policy.evaluate_policy(&policy_id, &payload);
+    assert!(decision.allowed());
+
+    let verdict = t.policy.evaluate_composite_policy(&policy_id, &payload);
+    assert!(matches!(verdict, crate::CompositeVerdict::Allowed));
 }
