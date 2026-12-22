@@ -4767,6 +4767,46 @@ fn refund_entrypoint_validates_the_ledger_timestamp_before_and_after_expiry() {
     assert_eq!(balances(&h), (5_000, 0, 0));
 }
 
+#[test]
+fn issue_655_named_error_codes_are_what_the_escrow_returns() {
+    use astroid_shared::errors::{
+        ESCROW_ALREADY_CLAIMED, ESCROW_NOT_READY, INVALID_RELEASE_CONDITION,
+    };
+    // The named constants are aliases: their numeric codes are frozen.
+    assert_eq!(ESCROW_NOT_READY as u32, 81);
+    assert_eq!(ESCROW_ALREADY_CLAIMED as u32, 87);
+    assert_eq!(INVALID_RELEASE_CONDITION as u32, 64);
+
+    // Invalid release condition: a threshold with no participants.
+    let h = setup(5_000, 0);
+    assert_eq!(
+        h.client
+            .try_create_with_release_condition(&release_condition_config(
+                &h,
+                &one_asset(&h, 1_000),
+                &Vec::new(&h.env),
+                1,
+                START + 10_000,
+            )),
+        Err(Ok(INVALID_RELEASE_CONDITION))
+    );
+
+    // Premature refund is ESCROW_NOT_READY; refund_expired on a settled
+    // escrow is ESCROW_ALREADY_CLAIMED.
+    let id = create(&h, &one_asset(&h, 2_000), DEADLINE, 0);
+    at(&h, DEADLINE - 1);
+    assert_eq!(
+        h.client.try_refund(&h.sender, &id),
+        Err(Ok(ESCROW_NOT_READY))
+    );
+    at(&h, DEADLINE + 1);
+    h.client.refund(&h.sender, &id);
+    assert_eq!(
+        h.client.try_refund_expired(&id),
+        Err(Ok(ESCROW_ALREADY_CLAIMED))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Issue #668: one creation / funding event schema on every path
 // ---------------------------------------------------------------------------
