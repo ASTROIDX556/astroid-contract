@@ -1,14 +1,13 @@
 //! Unit tests for the deterministic per-agent spending limit (Issue #471).
-//!+
+//!
 //! Covers the per-transaction cap, daily cumulative tracking, the automatic
 //! UTC-midnight window reset, the exact-boundary cases, owner gating, input
 //! validation, and the shared error codes each refusal reports.
 
 use astroid_shared::constants::SECONDS_PER_DAY;
 use astroid_shared::errors::Error;
-use soroban_sdk::testutils::Ledger;
 use soroban_sdk::{
-    testutils::Address as _,
+    testutils::{Address as _, Ledger},
     Address, BytesN, Env, String,
 };
 
@@ -307,8 +306,8 @@ fn spend_past_daily_cap_is_budget_exceeded_and_records_nothing() {
     t.limit(PER_TX, DAILY);
     t.record(1_000).unwrap();
     t.record(1_000).unwrap();
-    assert_eq!(t.check(501), Err(Error::BudgetLimitExceeded));
-    assert_eq!(t.record(501), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.check(501), Err(Error::BudgetDailyLimitExceeded));
+    assert_eq!(t.record(501), Err(Error::BudgetDailyLimitExceeded));
     assert_eq!(t.spent(), 2_000);
     // A smaller spend that fits still goes through.
     assert_eq!(t.record(500), Ok(0));
@@ -341,7 +340,7 @@ fn tightening_mid_day_counts_spend_already_recorded() {
     t.record(1_000).unwrap();
     t.record(1_000).unwrap();
     t.limit(PER_TX, 2_000);
-    assert_eq!(t.record(1), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.record(1), Err(Error::BudgetDailyLimitExceeded));
 }
 
 #[test]
@@ -352,7 +351,7 @@ fn spend_without_a_limit_is_unrestricted_but_tracked() {
     assert_eq!(t.spent(), 2_000);
     // A limit introduced later the same day sees the real running total.
     t.limit(PER_TX, DAILY);
-    assert_eq!(t.record(600), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.record(600), Err(Error::BudgetDailyLimitExceeded));
     assert_eq!(t.record(500), Ok(0));
 }
 
@@ -369,7 +368,7 @@ fn window_resets_at_utc_midnight() {
     let midnight = (NOON / SECONDS_PER_DAY + 1) * SECONDS_PER_DAY;
     // One second before midnight is still the exhausted day.
     t.set_time(midnight - 1);
-    assert_eq!(t.check(1), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.check(1), Err(Error::BudgetDailyLimitExceeded));
 
     // Midnight itself opens the next window (start inclusive).
     t.set_time(midnight);
@@ -394,7 +393,7 @@ fn window_reset_after_multi_day_gap_does_not_accrue() {
     t.record(1_000).unwrap();
     t.record(1_000).unwrap();
     t.record(500).unwrap();
-    assert_eq!(t.record(1), Err(Error::BudgetLimitExceeded));
+    assert_eq!(t.record(1), Err(Error::BudgetDailyLimitExceeded));
 }
 
 #[test]
@@ -487,8 +486,10 @@ fn test_policy_evaluation_caching_and_storage_read_optimization() {
     t.policy.set_composite_rule(&t.owner, &policy_id, &tree);
 
     let asset = Address::generate(&t.env);
-    t.policy.set_allowance(&t.owner, &policy_id, &asset, &10_000, &0, &0);
-    t.policy.add_asset_to_whitelist(&t.owner, &policy_id, &asset);
+    t.policy
+        .set_allowance(&t.owner, &policy_id, &asset, &10_000, &0);
+    t.policy
+        .add_asset_to_whitelist(&t.owner, &policy_id, &asset);
 
     let payload = crate::TransactionPayload {
         asset,

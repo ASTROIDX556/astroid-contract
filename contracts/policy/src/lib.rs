@@ -151,6 +151,7 @@ use astroid_shared::math::{checked_add, checked_sub};
 use astroid_shared::types::AssetAmount;
 use astroid_shared::validation::{
     require_non_empty, require_non_negative_amount, require_positive_amount,
+    require_valid_policy_limit,
 };
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Map, String, Vec,
@@ -492,12 +493,7 @@ fn evaluate_node(
             if let Some(permits) = context.allowance_permits {
                 return leaf(permits);
             }
-            let permits = allowance_permits(
-                env,
-                policy_id,
-                &payload.asset,
-                payload.amount,
-            )?;
+            let permits = allowance_permits(env, policy_id, &payload.asset, payload.amount)?;
             context.allowance_permits = Some(permits);
             leaf(permits)
         }
@@ -667,7 +663,9 @@ impl PolicyDenialReason {
             | PolicyDenialReason::CompositeRuleDenied
             | PolicyDenialReason::RuleStackDenied
             | PolicyDenialReason::OutsideTransferWindow => Error::PolicyDenied,
-            PolicyDenialReason::Expired => Error::PolicyExpired,
+            // Issue #764: the explicit named alias for an expired policy's
+            // refusal, wire-identical to `Error::PolicyExpired` (25).
+            PolicyDenialReason::Expired => Error::EXPIRED_POLICY,
             PolicyDenialReason::RecipientBlacklisted => Error::PolicyRecipientRestricted,
             PolicyDenialReason::MerchantBlacklisted => Error::PolicyMerchantBlocked,
             PolicyDenialReason::AssetNotWhitelisted => Error::AssetNotAuthorized,
@@ -1005,11 +1003,11 @@ impl PolicyContract {
     ) -> Result<(), Error> {
         owner.require_auth();
         require_non_empty(&policy_id)?;
-        // Issue #448: a negative transaction limit can never be satisfied, so
-        // reject it at creation time rather than storing a policy that denies
-        // every spend. Zero remains the documented "no per-tx cap" sentinel and
-        // is therefore deliberately accepted.
-        require_non_negative_amount(max_amount)?;
+        // Issue #448 / #764: a negative transaction limit can never be
+        // satisfied, so reject it at creation time rather than storing a
+        // policy that denies every spend. Zero remains the documented "no
+        // per-tx cap" sentinel and is therefore deliberately accepted.
+        require_valid_policy_limit(max_amount)?;
         if env
             .storage()
             .persistent()
@@ -1040,14 +1038,10 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("registd"),
-            policy_id,
+            policy_id.clone(),
         );
+        events::policy_created(&env, &policy_id, &policy.owner);
         Ok(())
-    }
-
-    /// Helper to verify that the caller is the owner of the policy.
-    fn require_admin_or_wallet(env: &Env, caller: &Address, policy_id: &String) -> Result<(), Error> {
-        Self::require_policy_owner(env, caller, policy_id)
     }
 
     /// Rotate an existing policy hash — e.g. after the backend recomputes it.
@@ -1058,10 +1052,10 @@ impl PolicyContract {
         new_hash: BytesN<32>,
         new_max: i128,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
-        // Issue #448: rotate through the same bound check as creation so a
-        // malformed limit cannot be smuggled in through an update.
-        require_non_negative_amount(new_max)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        // Issue #448 / #764: rotate through the same bound check as creation
+        // so a malformed limit cannot be smuggled in through an update.
+        require_valid_policy_limit(new_max)?;
         let mut policy = Self::load(&env, &policy_id)?;
         policy.config_hash = new_hash;
         policy.max_amount = new_max;
@@ -1084,7 +1078,7 @@ impl PolicyContract {
         policy_id: String,
         enabled: bool,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let mut policy = Self::load(&env, &policy_id)?;
         policy.enabled = enabled;
         env.storage()
@@ -1097,8 +1091,14 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("enabled"),
-            (policy_id, enabled, env.ledger().timestamp()),
+            (policy_id.clone(), enabled, env.ledger().timestamp()),
         );
+        let action_symbol = if enabled {
+            symbol_short!("enable")
+        } else {
+            symbol_short!("disable")
+        };
+        events::policy_modified(&env, &policy_id, action_symbol, &caller);
         Ok(())
     }
 
@@ -1110,7 +1110,7 @@ impl PolicyContract {
         policy_id: String,
         strategy: PolicyCombinationStrategy,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let mut policy = Self::load(&env, &policy_id)?;
         policy.rule_combination_strategy = strategy;
         env.storage()
@@ -1120,8 +1120,9 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("stratgy"),
-            (policy_id, strategy as u32),
+            (policy_id.clone(), strategy as u32),
         );
+        events::policy_modified(&env, &policy_id, symbol_short!("stratgy"), &caller);
         Ok(())
     }
 
@@ -1148,7 +1149,7 @@ impl PolicyContract {
         end_time: u64,
         window_days: u64,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         // A non-zero day must be able to contain both bounds, otherwise the
         // `now % window_days` arithmetic below would compare times that can
         // never occur. The month cap keeps a mistyped value (e.g. ms instead
@@ -1170,8 +1171,9 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("timewin"),
-            (policy_id, start_time, end_time, window_days),
+            (policy_id.clone(), start_time, end_time, window_days),
         );
+        events::policy_modified(&env, &policy_id, symbol_short!("timewin"), &caller);
         Ok(())
     }
 
@@ -1201,7 +1203,7 @@ impl PolicyContract {
         policy_id: String,
         asset: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::AssetWhitelist(policy_id.clone(), asset.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1223,7 +1225,7 @@ impl PolicyContract {
         policy_id: String,
         asset: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::AssetWhitelist(policy_id.clone(), asset.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1247,7 +1249,7 @@ impl PolicyContract {
         policy_id: String,
         asset: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::AssetBlacklist(policy_id.clone(), asset.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1269,7 +1271,7 @@ impl PolicyContract {
         policy_id: String,
         asset: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::AssetBlacklist(policy_id.clone(), asset.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1300,7 +1302,7 @@ impl PolicyContract {
         policy_id: String,
         enabled: bool,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::AssetWhitelistEnabled(policy_id.clone());
         env.storage().persistent().set(&key, &enabled);
         // Issue #222 — same schema as `set_recipient_whitelist_enabled`'s
@@ -1349,7 +1351,7 @@ impl PolicyContract {
         policy_id: String,
         address: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1364,17 +1366,23 @@ impl PolicyContract {
         Ok(())
     }
 
-    /// Remove an address from the restricted blacklist (owner only).
+    /// Remove an address from the restricted blacklist (owner of the policy
+    /// that added the entry only).
     pub fn remove_blacklist(
         env: Env,
         caller: Address,
         policy_id: String,
         address: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
+        let recorded_policy: String = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        if recorded_policy != policy_id {
+            return Err(Error::PolicyUnauthorizedSigner);
         }
         env.storage().persistent().remove(&key);
         events::emit(
@@ -1393,7 +1401,7 @@ impl PolicyContract {
         policy_id: String,
         merchant_address: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::MerchantBlacklist(merchant_address.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1408,17 +1416,23 @@ impl PolicyContract {
         Ok(())
     }
 
-    /// Remove a merchant address from the merchant blacklist (owner only).
+    /// Remove a merchant address from the merchant blacklist (owner of the
+    /// policy that added the entry only).
     pub fn remove_merchant_blacklist(
         env: Env,
         caller: Address,
         policy_id: String,
         merchant_address: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::MerchantBlacklist(merchant_address.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
+        let recorded_policy: String = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        if recorded_policy != policy_id {
+            return Err(Error::PolicyUnauthorizedSigner);
         }
         env.storage().persistent().remove(&key);
         events::emit(
@@ -1437,7 +1451,7 @@ impl PolicyContract {
         policy_id: String,
         category: String,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         require_non_empty(&category)?;
         let key = DataKey::CategoryBlacklist(category.clone());
         if env.storage().persistent().has(&key) {
@@ -1453,17 +1467,23 @@ impl PolicyContract {
         Ok(())
     }
 
-    /// Remove a spending category from the category blacklist (owner only).
+    /// Remove a spending category from the category blacklist (owner of the
+    /// policy that added the entry only).
     pub fn remove_category_blacklist(
         env: Env,
         caller: Address,
         policy_id: String,
         category: String,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::CategoryBlacklist(category.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
+        let recorded_policy: String = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        if recorded_policy != policy_id {
+            return Err(Error::PolicyUnauthorizedSigner);
         }
         env.storage().persistent().remove(&key);
         events::emit(
@@ -1484,7 +1504,7 @@ impl PolicyContract {
         policy_id: String,
         address: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1499,17 +1519,23 @@ impl PolicyContract {
         Ok(())
     }
 
-    /// Remove a recipient address from the blocklist (owner only).
+    /// Remove a recipient address from the blocklist (owner of the policy
+    /// that added the entry only).
     pub fn remove_from_blocklist(
         env: Env,
         caller: Address,
         policy_id: String,
         address: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::Blacklist(address.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NotFound);
+        let recorded_policy: String = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        if recorded_policy != policy_id {
+            return Err(Error::PolicyUnauthorizedSigner);
         }
         env.storage().persistent().remove(&key);
         events::emit(
@@ -1536,7 +1562,7 @@ impl PolicyContract {
         policy_id: String,
         enabled: bool,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         env.storage().persistent().set(
             &DataKey::RecipientWhitelistEnabled(policy_id.clone()),
             &enabled,
@@ -1560,7 +1586,7 @@ impl PolicyContract {
         policy_id: String,
         recipient: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::RecipientWhitelist(policy_id.clone(), recipient.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -1600,7 +1626,7 @@ impl PolicyContract {
         policy_id: String,
         recipients: Vec<Address>,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         validate_whitelist_batch(&recipients)?;
 
         // Existing members are checked up front so an already-listed address
@@ -1648,7 +1674,7 @@ impl PolicyContract {
         policy_id: String,
         recipient: Address,
     ) -> Result<(), Error> {
-        Self::require_admin_or_wallet(&env, &caller, &policy_id)?;
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         let key = DataKey::RecipientWhitelist(policy_id.clone(), recipient.clone());
         if !env.storage().persistent().has(&key) {
             return Err(Error::NotFound);
@@ -1849,12 +1875,14 @@ impl PolicyContract {
         expires_at: u64,
     ) -> Result<(), Error> {
         Self::require_policy_owner(env, caller, &policy_id)?;
-        require_non_negative_amount(limit)?;
+        // Issue #764: a negative allowance limit can never be satisfied.
+        require_valid_policy_limit(limit)?;
         // Updating an allowance keeps existing spend so limits are enforced
         // cumulatively across updates. Settling first means a reset that is
         // already due is neither lost nor deferred by the update.
         let now = env.ledger().timestamp();
         let mut allowance = Self::get_allowance(env.clone(), policy_id.clone(), asset.clone());
+        let old_limit = allowance.limit;
         if !env
             .storage()
             .persistent()
@@ -1880,8 +1908,9 @@ impl PolicyContract {
             env,
             events::topic::POLICY,
             symbol_short!("allow_set"),
-            (policy_id, asset, limit),
+            (policy_id.clone(), asset.clone(), limit),
         );
+        events::policy_threshold_updated(env, &policy_id, &asset, old_limit, limit, caller);
         Ok(())
     }
 
@@ -1902,7 +1931,15 @@ impl PolicyContract {
             &env,
             events::topic::POLICY,
             symbol_short!("allow_rem"),
-            (policy_id, asset),
+            (policy_id.clone(), asset.clone()),
+        );
+        // Record removal in structured event
+        events::policy_revoked(
+            &env,
+            &policy_id,
+            symbol_short!("allow"),
+            &String::from_str(&env, "allowance"),
+            &caller,
         );
         Ok(())
     }
@@ -1981,7 +2018,8 @@ impl PolicyContract {
     ///
     /// `per_tx_limit` caps a single spend and `daily_limit` caps the agent's
     /// cumulative spend per UTC day; `0` disables either gate. Negative caps
-    /// are [`Error::InvalidAmount`]; a per-transaction cap above a non-zero
+    /// are [`Error::INVALID_POLICY_LIMIT`] (Issue #764, wire-identical to
+    /// [`Error::InvalidAmount`]); a per-transaction cap above a non-zero
     /// daily cap could never be used in full and is rejected as
     /// [`Error::InvalidInput`]. Spend already recorded today is kept, so
     /// tightening a limit mid-day takes effect against the real running total.
@@ -1994,8 +2032,8 @@ impl PolicyContract {
         daily_limit: i128,
     ) -> Result<(), Error> {
         Self::require_policy_owner(&env, &caller, &policy_id)?;
-        require_non_negative_amount(per_tx_limit)?;
-        require_non_negative_amount(daily_limit)?;
+        require_valid_policy_limit(per_tx_limit)?;
+        require_valid_policy_limit(daily_limit)?;
         if per_tx_limit > 0 && daily_limit > 0 && per_tx_limit > daily_limit {
             return Err(Error::InvalidInput);
         }
@@ -2074,7 +2112,7 @@ impl PolicyContract {
     /// | `amount <= 0`                               | [`Error::InvalidAmount`]  |
     /// | unknown `policy_id`                         | [`Error::NotFound`]       |
     /// | `amount > per_tx_limit`                     | [`Error::PolicyDenied`]   |
-    /// | today's spend + `amount` > `daily_limit`    | [`Error::BudgetLimitReached`] |
+    /// | today's spend + `amount` > `daily_limit`    | [`Error::BudgetDailyLimitExceeded`] |
     /// | the running total would overflow `i128`     | [`Error::Overflow`]       |
     ///
     /// An agent without a configured limit is not restricted by this gate; the
@@ -2689,7 +2727,10 @@ impl PolicyContract {
             if limit.daily_limit > 0 {
                 if new_spent > limit.daily_limit {
                     events_policy_violation(env, policy_id, "daily_limit_exceeded");
-                    return Err(Error::BudgetLimitExceeded);
+                    // A daily cap is a recurring window: the refusal clears at
+                    // the next UTC-day boundary, so it reports the dedicated
+                    // window-limit code rather than the generic budget breach.
+                    return Err(Error::BudgetDailyLimitExceeded);
                 }
                 remaining = checked_sub(limit.daily_limit, new_spent)?;
             }
@@ -2953,9 +2994,17 @@ impl PolicyContract {
 
     /// Publish the violation event for a denial, unless the rule that produced it
     /// already reported itself (see [`PolicyDenialReason::is_self_reported`]).
+    /// When a policy expires, also publish the canonical `PolicyExpired` event
+    /// (Issue #587).
     fn report_denial(env: &Env, policy_id: &String, reason: PolicyDenialReason) {
         if !reason.is_self_reported() {
             events_policy_violation(env, policy_id, reason.as_str());
+        }
+        if reason == PolicyDenialReason::Expired {
+            let expired_at = Self::load(env, policy_id)
+                .map(|p| p.expires_at)
+                .unwrap_or(0);
+            events::policy_expired(env, policy_id, expired_at, env.ledger().timestamp());
         }
     }
 
@@ -3054,7 +3103,8 @@ impl PolicyContract {
         }
         if policy.expires_at != 0 && now >= policy.expires_at {
             events_policy_violation(&env, &policy_id, PolicyDenialReason::Expired.as_str());
-            return Err(Error::PolicyDenied);
+            events::policy_expired(&env, &policy_id, policy.expires_at, now);
+            return Err(Error::PolicyExpired);
         }
 
         // Rules 2-4: recipient admission. One evaluation context shares the two

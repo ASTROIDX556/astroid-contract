@@ -126,8 +126,9 @@ use astroid_interfaces::{
     WalletModuleUpgradeHookClient,
 };
 use astroid_shared::constants::{
-    MAX_APPROVERS, MAX_REGISTRY_BATCH, MAX_UPGRADE_AUDIT_ENTRIES, PERSISTENT_BUMP_AMOUNT,
-    PERSISTENT_LIFETIME_THRESHOLD, UPGRADE_PROPOSAL_EXPIRY,
+    INSTANCE_BUMP_AMOUNT, INSTANCE_LIFETIME_THRESHOLD, MAX_APPROVERS, MAX_REGISTRY_BATCH,
+    MAX_UPGRADE_AUDIT_ENTRIES, PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD,
+    UPGRADE_PROPOSAL_EXPIRY,
 };
 use astroid_shared::ensure;
 use astroid_shared::errors::Error;
@@ -139,6 +140,11 @@ use soroban_sdk::{
 };
 
 mod version;
+
+/// Strkey of the ed25519 account whose public key is 32 zero bytes.
+const ZERO_ACCOUNT_STRKEY: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+/// Strkey of the contract whose ID is 32 zero bytes.
+const ZERO_CONTRACT_STRKEY: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
 
 /// How many of the most recently published `Organization` versions the registry
 /// scans when resolving an upgrade hash to the version that published it (see
@@ -506,6 +512,7 @@ impl RegistryContract {
         Self::check_frozen(&env)?;
         require_non_empty(&org)?;
         Self::require_admin(&env, &caller)?;
+        Self::require_non_zero(&env, &owner)?;
         let key = DataKey::Org(org.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyExists);
@@ -541,6 +548,7 @@ impl RegistryContract {
         if caller != current && !Self::is_admin(&env, &caller) {
             return Err(Error::Unauthorized);
         }
+        Self::require_non_zero(&env, &new_owner)?;
         env.storage().persistent().set(&key, &new_owner);
         Self::bump(&env, &key);
         astroid_shared::events::publish(
@@ -684,20 +692,28 @@ impl RegistryContract {
 
     /// Read a module's deprecation status (false when never flagged).
     pub fn is_module_deprecated(env: Env, org: String, kind: ModuleKind) -> bool {
-        env.storage()
-            .persistent()
-            .get(&DataKey::ModuleDeprecated(org, kind))
-            .unwrap_or(false)
+        let key = DataKey::ModuleDeprecated(org, kind);
+        match env.storage().persistent().get(&key) {
+            Some(deprecated) => {
+                Self::bump(&env, &key);
+                deprecated
+            }
+            None => false,
+        }
     }
 
     /// Read a registered module address bypassing the deprecation guard.
     /// Intended for legacy migrations and admin tooling that must still reach a
     /// deprecated implementation.
     pub fn get_module_address(env: Env, org: String, kind: ModuleKind) -> Result<Address, Error> {
-        env.storage()
+        let key = DataKey::Module(org, kind);
+        let address: Address = env
+            .storage()
             .persistent()
-            .get(&DataKey::Module(org, kind))
-            .ok_or(Error::NotFound)
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        Self::bump(&env, &key);
+        Ok(address)
     }
 
     /// Remove a module registration. Same gate as `register_module`: admin, org
@@ -753,6 +769,7 @@ impl RegistryContract {
         Self::check_frozen(&env)?;
         caller.require_auth();
         let owner = Self::require_root_owner(&env, &caller, &org)?;
+        Self::require_non_zero(&env, &account)?;
         if account == owner {
             return Err(Error::InvalidInput);
         }
@@ -1478,7 +1495,11 @@ impl RegistryContract {
     ) -> Result<Address, Error> {
         Self::check_frozen(&env)?;
         require_non_empty(&org)?;
-        Ok(Self::plan_upgrade(&env, &org, kind, target_version)?.address)
+        let plan = Self::plan_upgrade(&env, &org, kind, target_version)?;
+        if kind == ModuleKind::Wallet {
+            Self::check_wallet_module_hook(&env, &plan.address)?;
+        }
+        Ok(plan.address)
     }
 
     /// Owner-gated pre-flight that validates a version transition and publishes
@@ -1950,16 +1971,19 @@ impl RegistryContract {
     /// Emergency freeze - only registered org owners can freeze.
     pub fn freeze(env: Env, caller: Address, org: String) -> Result<(), Error> {
         caller.require_auth();
+        let org_key = DataKey::Org(org.clone());
         let owner: Address = env
             .storage()
             .persistent()
-            .get(&DataKey::Org(org.clone()))
+            .get(&org_key)
             .ok_or(Error::NotFound)?;
+        Self::bump(&env, &org_key);
         ensure!(
             owner == caller || Self::is_admin(&env, &caller),
             Error::Unauthorized
         );
         env.storage().instance().set(&DataKey::Frozen, &true);
+        Self::bump_instance(&env);
         astroid_shared::events::publish(
             &env,
             ContractEvent::RegistryFrozen {
@@ -1975,16 +1999,19 @@ impl RegistryContract {
     pub fn unfreeze(env: Env, caller: Address, org: String) -> Result<(), Error> {
         caller.require_auth();
         // Bypass frozen check - unfreeze must work even when frozen
+        let org_key = DataKey::Org(org.clone());
         let owner: Address = env
             .storage()
             .persistent()
-            .get(&DataKey::Org(org.clone()))
+            .get(&org_key)
             .ok_or(Error::NotFound)?;
+        Self::bump(&env, &org_key);
         ensure!(
             owner == caller || Self::is_admin(&env, &caller),
             Error::Unauthorized
         );
         env.storage().instance().set(&DataKey::Frozen, &false);
+        Self::bump_instance(&env);
         astroid_shared::events::publish(
             &env,
             ContractEvent::RegistryFrozen {
@@ -2057,7 +2084,13 @@ impl RegistryContract {
     /// Read-only check to see if a WASM hash is approved for a given kind.
     pub fn is_wasm_approved(env: Env, kind: ModuleKind, wasm_hash: BytesN<32>) -> bool {
         let key = DataKey::ApprovedWasm(kind, wasm_hash);
-        env.storage().persistent().get(&key).unwrap_or(false)
+        match env.storage().persistent().get(&key) {
+            Some(approved) => {
+                Self::bump(&env, &key);
+                approved
+            }
+            None => false,
+        }
     }
 
     // --- internal helpers ---
@@ -2306,7 +2339,19 @@ impl RegistryContract {
             return false;
         }
         strkey.copy_into_slice(&mut buf);
-        buf[0] == b'C'
+        buf[0] == b'C' && &buf[..] != ZERO_CONTRACT_STRKEY.as_bytes()
+    }
+
+    /// Reject the all-zero account and contract IDs, which no party controls:
+    /// recording one as an owner, delegate or module would strand whatever it
+    /// was meant to govern.
+    fn require_non_zero(env: &Env, address: &Address) -> Result<(), Error> {
+        for zero in [ZERO_ACCOUNT_STRKEY, ZERO_CONTRACT_STRKEY] {
+            if *address == Address::from_string(&String::from_str(env, zero)) {
+                return Err(Error::InvalidAddress);
+            }
+        }
+        Ok(())
     }
 
     /// Forget a module's version pin. Called from the two paths that replace or
@@ -2401,11 +2446,13 @@ impl RegistryContract {
     /// are deliberately not delegable, so a delegated role can never administer
     /// roles or otherwise escalate.
     fn require_root_owner(env: &Env, caller: &Address, org: &String) -> Result<Address, Error> {
+        let key = DataKey::Org(org.clone());
         let owner: Address = env
             .storage()
             .persistent()
-            .get(&DataKey::Org(org.clone()))
+            .get(&key)
             .ok_or(Error::NotFound)?;
+        Self::bump(env, &key);
         if &owner != caller && !Self::is_admin(env, caller) {
             return Err(Error::Unauthorized);
         }
@@ -2418,13 +2465,20 @@ impl RegistryContract {
     /// [`Error::Unauthorized`] — a stranger asking about a non-existent org
     /// learns nothing either way.
     fn effective_role(env: &Env, org: &String, account: &Address) -> Option<RegistryRole> {
-        let owner: Option<Address> = env.storage().persistent().get(&DataKey::Org(org.clone()));
+        let org_key = DataKey::Org(org.clone());
+        let owner: Option<Address> = env.storage().persistent().get(&org_key);
+        if owner.is_some() {
+            Self::bump(env, &org_key);
+        }
         if owner.as_ref() == Some(account) {
             return Some(RegistryRole::Owner);
         }
-        env.storage()
-            .persistent()
-            .get(&DataKey::OrgRole(org.clone(), account.clone()))
+        let role_key = DataKey::OrgRole(org.clone(), account.clone());
+        let role: Option<RegistryRole> = env.storage().persistent().get(&role_key);
+        if role.is_some() {
+            Self::bump(env, &role_key);
+        }
+        role
     }
 
     /// Permission guard for the org-scoped module registrations: the protocol
@@ -2485,6 +2539,12 @@ impl RegistryContract {
             PERSISTENT_LIFETIME_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+    }
+
+    fn bump_instance(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
     }
 }
 
@@ -2630,12 +2690,21 @@ impl UpgradeableInterface for RegistryContract {
     /// registry that could not replace its own code during an incident would be
     /// the one contract nobody could repair.
     fn upgrade(env: Env, caller: Address, wasm_hash: soroban_sdk::BytesN<32>) -> Result<(), Error> {
-        // Gate 1: the recorded upgrade admin's signature or multi-admin/multisig
-        // signature, then the approval for this kind — the shared rule, resolved
-        // against this contract's own approval list for the reason given above.
+        // Gate 1: when a designated multisig governance contract is registered,
+        // only that multisig contract may invoke `upgrade` (Issue #589) — direct
+        // owner/admin invocation is rejected with `Error::UnauthorizedUpgrade`.
+        // Before a multisig is configured, fall back to the recorded upgrade admin.
         caller.require_auth();
         let authority = astroid_interfaces::upgrade::get_authority(&env)?;
-        if authority.admin != caller && !Self::is_admin(&env, &caller) {
+        if let Some(multisig) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::Multisig)
+        {
+            if caller != multisig {
+                return Err(Error::UnauthorizedUpgrade);
+            }
+        } else if authority.admin != caller && !Self::is_admin(&env, &caller) {
             return Err(Error::Unauthorized);
         }
         ensure!(
