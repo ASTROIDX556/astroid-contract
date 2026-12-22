@@ -163,6 +163,7 @@
 //! `dependencies`, `dependencies_met`, `vote_bars` and `can_execute` views.
 //! `initialize` also stores the mandatory per-proposal timelock.
 
+pub mod policy_validation;
 mod timelock;
 
 use astroid_interfaces::{MultisigClient, ProposalInterface, UpgradeableInterface};
@@ -908,9 +909,6 @@ impl ProposalContract {
         let mut proposal = Self::load(&env, id)?;
         if proposal.state == ProposalState::Defeated {
             return Err(Error::ProposalDefeated);
-        }
-        if proposal.expires_at != 0 && (env.ledger().sequence() as u64) > proposal.expires_at {
-            return Err(Error::ProposalExpired);
         }
         if proposal.is_expired(&env) {
             return Err(Error::ProposalExpired);

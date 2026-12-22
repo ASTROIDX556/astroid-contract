@@ -4,8 +4,10 @@
 //!
 //! Enforces spending limits (PRD Doc 7 §Budget). Every spend calls
 //! [`BudgetContract::consume`], which debits the remaining allocation and
-//! reverts with [`Error::BudgetLimitReached`] when a spend would push spending past
-//! the limit. Budgets support periodic auto-reset windows (daily / weekly /
+//! reverts with [`BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED`] when a spend would
+//! push spending past a recurring window's limit, or with
+//! [`BudgetError::BUDGET_TOTAL_EXCEEDED`] when it would exhaust a one-shot
+//! envelope. Budgets support periodic auto-reset windows (daily / weekly /
 //! monthly), optional unspent-allowance rollover into the next period, an
 //! expiration timestamp after which consumption is rejected, freezing,
 //! archiving and moving allocation between two budgets.
@@ -42,9 +44,10 @@
 //! When several whole windows lapse with no activity in between (a multi-window
 //! gap), the hook still settles in a single step. Rollover **does not compound
 //! across lapsed windows**: only the immediately preceding window contributes
-//! its unspent remainder; every fully idle window inside the gap contributes a
-//! full base limit, and the accumulated total is clamped once to the budget's
-//! effective rollover cap. Without that clamp a budget left dormant for `n`
+//! its unspent remainder; every fully idle window inside the gap contributes
+//! the configured rollover percentage of the base limit, and the accumulated
+//! total is clamped once to the budget's effective rollover cap. Without that
+//! clamp a budget left dormant for `n`
 //! windows could accrue roughly `n × limit`, letting an agent drain far more
 //! than one period's worth of allowance in a single window — exactly what the
 //! cap exists to prevent. (Deliberate design decision, see the PR for #246.)
@@ -55,9 +58,10 @@
 //! cap** — the smaller of the owner-set absolute `rollover_cap` (0 = uncapped)
 //! and the protocol percentage ceiling `rollover_max_bps` of the base limit
 //! (0 = uncapped). The closing balance *replaces* the credit carried into the
-//! period instead of stacking on top of it, so an untouched budget gains
-//! exactly one base limit per period and can never outrun the allowance it was
-//! granted. The cap is what stops a budget that is left idle for a long stretch
+//! period instead of stacking on top of it, so an untouched budget gains only
+//! the configured rollover percentage of its base limit per period and cannot
+//! outrun the allowance it was granted. A configured cap stops a budget that is
+//! left idle for a long stretch
 //! from silently accruing a balance far larger than the limit it was granted,
 //! which an agent could then drain in one period.
 //!
@@ -108,17 +112,20 @@
 //! | Condition                                                   | Error                          | Code |
 //! |-------------------------------------------------------------|--------------------------------|------|
 //! | No budget exists for the id                                 | [`Error::BudgetNotFound`] (alias of `NotFound`) | 1 |
-//! | Spend would exceed the effective ceiling / per-asset limit  | [`Error::ExceededSpendLimit`] (alias of `BudgetExceeded`) | 40 |
+//! | Spend would exceed the effective ceiling / per-asset limit  | [`Error::SpendingLimitExceeded`] (alias of `BudgetExceeded`) | 40 |
+//! | Spend breaches a *recurring* window's limit (daily/weekly/monthly/custom, or a windowed per-asset allowance) | [`BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED`] | 97 |
+//! | Spend exhausts a *one-shot* (non-recurring) envelope        | [`BudgetError::BUDGET_TOTAL_EXCEEDED`] | 98 |
 //! | Budget window has closed (`now >= expires_at`)              | [`Error::BudgetExpired`]       | 44 |
-//! | Budget has not started yet (`now < starts_at`)              | [`BudgetError::BudgetNotActive`] | 45 |
+//! | Budget has not started yet (`now < starts_at`)              | [`BudgetError::BudgetNotActive`] / [`Error::BUDGET_NOT_ACTIVE`] | 45 |
 //! | Expiry not after now/start, zero-length `Custom` interval, deficit on a non-recurring period | [`Error::InvalidTimeWindow`] | 46 |
 //! | Spend / release / transfer amount `<= 0`                    | [`Error::InvalidAmount`]       | 12 |
 //! | Negative limit or rollover cap                              | [`Error::InvalidAmount`]       | 12 |
 //! | Limit below spent                                            | [`Error::InvalidInput`]        | 4  |
 //! | Invalid rollover configuration                               | [`Error::InvalidRolloverConfig`] | 47 |
+//! | Rollover enabled on a budget or per-asset limit that never recurs | [`Error::InvalidRolloverPeriod`] | 99 |
 //! | Checked arithmetic in a spend/fund/allocate path overflowed  | [`Error::BUDGET_OVERFLOW`]     | 48 |
-//! | Spend/consume would breach the effective ceiling            | [`Error::BUDGET_LIMIT_EXCEEDED`] | 49 |
-//! | Rollover would settle more than `MAX_ROLLOVER_PERIODS`      | [`Error::BUDGET_ROLLOVER_EXCEEDED`] | 95 |
+//! | Generic effective-ceiling breach (legacy code, kept published for consumers that decode it) | [`Error::BUDGET_LIMIT_EXCEEDED`] | 49 |
+//! | Rollover would settle more than `MAX_ROLLOVER_PERIODS`      | [`Error::BUDGET_ROLLOVER_EXCEEDED`] | 96 |
 //! | Other checked arithmetic would overflow `i128`              | [`Error::Overflow`]            | 11 |
 //! | Caller is not the budget owner                              | [`Error::Unauthorized`]        | 3  |
 //! | Budget is frozen / archived                                 | [`Error::BudgetFrozen`] / [`Error::BudgetArchived`] | 41 / 42 |
@@ -129,9 +136,10 @@ use astroid_shared::constants::{
     PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD,
 };
 use astroid_shared::errors::{BudgetError, Error};
-use astroid_shared::events::ContractEvent;
+use astroid_shared::events::{BudgetUtilizationWarning, ContractEvent};
 use astroid_shared::math::{
-    calculate_budget_rollover, safe_add, safe_mul, safe_percentage, safe_sub,
+    calculate_budget_rollover, checked_add_spend, checked_add_u64, checked_div_u64,
+    checked_mul_u64, checked_sub_u64, safe_add, safe_mul, safe_percentage, safe_sub,
 };
 use astroid_shared::types::ResourceState;
 use astroid_shared::validation::{
@@ -270,12 +278,52 @@ pub struct WindowStatus {
     pub periods: u64,
 }
 
+/// Result of deterministic period rollover boundary validation (Issue #682).
+///
+/// Captures the current window anchor, the re-anchored next window bounds
+/// `[next_window_start, next_window_end)`, the number of whole periods elapsed,
+/// and whether a rollover transition is due at the evaluated ledger timestamp.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeriodRolloverValidation {
+    pub current_window_start: u64,
+    pub next_window_start: u64,
+    pub next_window_end: u64,
+    pub periods_elapsed: u64,
+    pub rollover_due: bool,
+}
+
+/// Descriptor for one budget requirement in a multi-budget pre-check (Issue #590).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetCheckRequest {
+    pub budget_id: String,
+    pub amount: i128,
+}
+
+/// Structured outcome of [`BudgetContract::verify_budgets_batch`] (Issue #590).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchBudgetCheckResult {
+    /// `true` when every budget requirement passed validation.
+    pub all_passed: bool,
+    /// Zero-based index of the first failing requirement (`u32::MAX` when all pass).
+    pub failed_index: u32,
+    /// Budget identifier of the first failing requirement (empty when all pass).
+    pub failed_budget_id: String,
+    /// Deterministic [`Error`] wire code of the first failure (`0` when all pass).
+    pub error_code: u32,
+}
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
     Admin,
     Budget(String),
     AssetBudget(String, Address),
+    /// `(window_start, threshold_bps)` of the highest utilization warning
+    /// already published for a budget, so a level fires once per period.
+    UtilizationWarning(String),
 }
 #[contract]
 pub struct BudgetContract;
@@ -397,8 +445,8 @@ impl BudgetContract {
         max_rollover_cap: i128,
         expires_at: u64,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(max_rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(max_rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -461,8 +509,8 @@ impl BudgetContract {
         owner.require_auth();
         require_non_empty(&budget_id)?;
         Self::require_valid_limit(limit)?;
-        Self::require_valid_limit(rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -558,14 +606,17 @@ impl BudgetContract {
         rollover_cap: i128,
         rollover_max_bps: i128,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(rollover_cap)?;
-        Self::require_valid_limit(rollover_max_bps)?;
+        Self::require_valid_rollover_setting(rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_max_bps)?;
         // A percentage cap of 100% or more would not bound anything.
         if rollover_max_bps >= BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
         if period == Period::Custom && period_seconds == 0 {
             return Err(Error::InvalidTimeWindow);
+        }
+        if rollover_enabled && Self::window_of(period, period_seconds).is_none() {
+            return Err(Error::InvalidRolloverPeriod);
         }
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_active(&budget)?;
@@ -631,14 +682,17 @@ impl BudgetContract {
         rollover_bps: i128,
         max_rollover_cap: i128,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(max_rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(max_rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_active(&budget)?;
         Self::require_not_expired(&env, &budget)?;
+        if rollover_enabled && Self::window_of(budget.period, budget.period_seconds).is_none() {
+            return Err(Error::InvalidRolloverPeriod);
+        }
         // Settle pending transition if due
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
 
@@ -669,9 +723,6 @@ impl BudgetContract {
     pub fn reset(env: Env, caller: Address, budget_id: String) -> Result<(), Error> {
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_not_archived(&budget)?;
-        if budget.period == Period::None {
-            return Err(Error::BudgetResetBoundsExceeded);
-        }
         Self::require_started(&env, &budget).map_err(Error::from)?;
         Self::require_not_expired(&env, &budget)?;
         budget.spent = 0;
@@ -695,9 +746,6 @@ impl BudgetContract {
     pub fn rollover(env: Env, caller: Address, budget_id: String) -> Result<(), Error> {
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_not_archived(&budget)?;
-        if !budget.rollover_enabled {
-            return Err(Error::BudgetRolloverNotAllowed);
-        }
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
         Self::store(&env, &budget_id, &budget);
         Ok(())
@@ -710,13 +758,14 @@ impl BudgetContract {
         budget_id: String,
         new_limit: i128,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(new_limit)?;
+        require_positive_amount(new_limit)?;
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_not_archived(&budget)?;
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
         if new_limit < budget.spent {
             return Err(Error::InvalidInput);
         }
+        let old_limit = budget.limit;
         budget.limit = new_limit;
         Self::store(&env, &budget_id, &budget);
         events::budget_updated(
@@ -726,6 +775,7 @@ impl BudgetContract {
             new_limit,
             (budget_id.clone(), new_limit),
         );
+        events::budget_limit_adjusted(&env, &budget_id, old_limit, new_limit, &caller);
         Ok(())
     }
     /// Fund (top up) a budget: raise its per-period `limit` by `amount`.
@@ -742,6 +792,7 @@ impl BudgetContract {
         let mut budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_not_archived(&budget)?;
         Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
+        let old_limit = budget.limit;
         budget.limit = safe_add(budget.limit, amount).map_err(|_| Error::BUDGET_OVERFLOW)?;
         Self::store(&env, &budget_id, &budget);
         events::budget_updated(
@@ -751,6 +802,7 @@ impl BudgetContract {
             amount,
             (budget_id.clone(), amount, budget.limit),
         );
+        events::budget_limit_adjusted(&env, &budget_id, old_limit, budget.limit, &caller);
         let available = Self::effective_remaining(&budget)
             .unwrap_or(i128::MAX)
             .max(0);
@@ -831,7 +883,9 @@ impl BudgetContract {
         // Only the unspent portion of `from` may be reallocated.
         let available = safe_sub(from.limit, from.spent).map_err(|_| Error::BUDGET_OVERFLOW)?;
         if amount > available {
-            return Err(Error::BUDGET_LIMIT_EXCEEDED);
+            // The unspent total allocation is exhausted: a `from` budget has no
+            // window to replenish what a reallocation would take beyond this.
+            return Err(Error::BUDGET_TOTAL_EXCEEDED);
         }
         from.limit = safe_sub(from.limit, amount).map_err(|_| Error::BUDGET_OVERFLOW)?;
         to.limit = safe_add(to.limit, amount).map_err(|_| Error::BUDGET_OVERFLOW)?;
@@ -868,7 +922,7 @@ impl BudgetContract {
         limit: i128,
         window_seconds: u64,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(limit)?;
+        require_non_negative_amount(limit)?;
         let budget = Self::require_owner(&env, &budget_id, &caller)?;
         Self::require_active(&budget)?;
         Self::require_not_expired(&env, &budget)?;
@@ -908,8 +962,8 @@ impl BudgetContract {
         max_rollover_cap: i128,
     ) -> Result<(), Error> {
         Self::require_valid_limit(limit)?;
-        Self::require_valid_limit(max_rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(max_rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -949,8 +1003,8 @@ impl BudgetContract {
         rollover_bps: i128,
         max_rollover_cap: i128,
     ) -> Result<(), Error> {
-        Self::require_valid_limit(max_rollover_cap)?;
-        Self::require_valid_limit(rollover_bps)?;
+        Self::require_valid_rollover_setting(max_rollover_cap)?;
+        Self::require_valid_rollover_setting(rollover_bps)?;
         if rollover_bps > BPS_DENOMINATOR {
             return Err(Error::InvalidRolloverConfig);
         }
@@ -963,6 +1017,9 @@ impl BudgetContract {
             .persistent()
             .get(&key)
             .ok_or(Error::AssetNotAuthorized)?;
+        if rollover_enabled && asset_budget.window_seconds == 0 {
+            return Err(Error::InvalidRolloverPeriod);
+        }
         Self::asset_window_transition(&env, &mut asset_budget, &budget_id, &token, true);
 
         asset_budget.rollover_enabled = rollover_enabled;
@@ -1016,12 +1073,19 @@ impl BudgetContract {
         // off the schedule) can fire afterwards.
         Self::asset_window_transition(&env, &mut asset_budget, &budget_id, &token, true);
 
-        // Check if within limit (accounting for any rollover credit)
+        // Check if within limit (accounting for any rollover credit). A windowed
+        // per-asset allowance replenishes on its own cadence, so a breach is a
+        // *window* refusal; a one-shot (windowless) per-asset limit is an
+        // absolute depletion of that allowance instead.
         let capacity = Self::asset_capacity(&asset_budget)?;
-        let new_spent =
-            safe_add(asset_budget.spent, amount).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
+        let new_spent = checked_add_spend(asset_budget.spent, amount)
+            .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         if new_spent > capacity {
-            return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
+            return Err(if asset_budget.window_seconds > 0 {
+                BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+            } else {
+                BudgetError::BUDGET_TOTAL_EXCEEDED
+            });
         }
         asset_budget.spent = new_spent;
         env.storage().persistent().set(&key, &asset_budget);
@@ -1049,14 +1113,15 @@ impl BudgetContract {
     /// tokens are rejected with [`Error::InvalidInput`] so a spend cannot be
     /// split into legs that individually fit but jointly breach the cap, and
     /// each leg's new spent total must stay within the token's current-window
-    /// limit ([`Error::BudgetLimitReached`] otherwise). Only when every leg passes
+    /// limit (the granular window/total codes otherwise, see the module's
+    /// error-code table). Only when every leg passes
     /// are all new spent totals persisted — a single breach rejects the whole
     /// batch and leaves every ledger untouched. Time-based window resets,
     /// lifecycle state and the scheduled-start gate are checked exactly as
     /// [`Self::check_and_record_spend`] does, and — like that entrypoint — the
     /// refusal is reported through [`BudgetError`] so a not-yet-started budget
-    /// keeps its distinct `BudgetNotActive` code instead of folding onto the
-    /// shared table.
+    /// keeps its distinct `BUDGET_NOT_ACTIVE` code (45) on the wire in both
+    /// error tables.
     pub fn check_and_record_batch_spend(
         env: Env,
         caller: Address,
@@ -1099,10 +1164,16 @@ impl BudgetContract {
             // Same ceiling as the single-leg path: the base limit plus any
             // rollover credit banked from earlier windows. Checking against
             // the bare limit refused spends `check_and_record_spend` accepts.
-            let new_spent = safe_add(asset_budget.spent, spend.amount)
+            // The refusal keeps that path's granular code: a windowed leg is
+            // a window breach, a windowless leg an absolute depletion.
+            let new_spent = checked_add_spend(asset_budget.spent, spend.amount)
                 .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
             if new_spent > Self::asset_capacity(&asset_budget)? {
-                return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
+                return Err(if asset_budget.window_seconds > 0 {
+                    BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+                } else {
+                    BudgetError::BUDGET_TOTAL_EXCEEDED
+                });
             }
             asset_budget.spent = new_spent;
             settled.push_back(asset_budget);
@@ -1138,6 +1209,7 @@ impl BudgetContract {
         Ok(())
     }
     // --- views ---
+    /// Read the stored budget without settling or persisting a window transition.
     pub fn get(env: Env, budget_id: String) -> Result<Budget, Error> {
         Self::load(&env, &budget_id)
     }
@@ -1247,6 +1319,142 @@ impl BudgetContract {
         Self::calculate_rollover(&budget, now)
     }
 
+    /// Deterministic period rollover check (Issue #591).
+    ///
+    /// Verifies the current ledger timestamp against the budget's active period
+    /// start and expiry bounds:
+    /// - Rejects premature access before `window_start` with [`Error::BudgetNotActive`].
+    /// - Rejects expired budgets (`now >= expires_at`) with [`Error::BudgetExpired`].
+    /// - Automatically rolls over and persists lapsed recurring windows when
+    ///   `now >= window_start + duration`.
+    pub fn check_period_rollover(env: Env, budget_id: String) -> Result<WindowStatus, Error> {
+        let mut budget = Self::load(&env, &budget_id)?;
+        Self::require_not_archived(&budget)?;
+        let now = env.ledger().timestamp();
+        if now < budget.window_start {
+            return Err(Error::BudgetNotActive);
+        }
+        if budget.expires_at != 0 && now >= budget.expires_at {
+            return Err(Error::BudgetExpired);
+        }
+        let periods = Self::check_and_rollover_window(&env, &budget_id, &mut budget)?;
+        if periods > 0 {
+            Self::store(&env, &budget_id, &budget);
+        }
+        Self::window_status_of(&budget, periods)
+    }
+
+    /// Read-only deterministic period rollover validation (Issue #682).
+    ///
+    /// Evaluates the stored budget against `env.ledger().timestamp()` using
+    /// checked `u64` arithmetic without mutating storage:
+    /// - Rejects expired budgets (`now >= expires_at`) with [`Error::BudgetExpired`].
+    /// - Rejects premature timestamps (`now < window_start`) with [`Error::BudgetNotActive`].
+    /// - Rejects malformed periods or unrepresentable future window bounds with
+    ///   [`Error::BUDGET_PERIOD_INVALID`].
+    /// - Rejects multi-period skips exceeding [`MAX_ROLLOVER_PERIODS`] with
+    ///   [`Error::BUDGET_ROLLOVER_EXCEEDED`].
+    pub fn validate_period_rollover(
+        env: Env,
+        budget_id: String,
+    ) -> Result<PeriodRolloverValidation, Error> {
+        let budget = Self::load(&env, &budget_id)?;
+        Self::validate_window(&budget)?;
+        let now = env.ledger().timestamp();
+        if budget.expires_at != 0 && now >= budget.expires_at {
+            return Err(Error::BudgetExpired);
+        }
+        Self::validate_period_rollover_boundaries(
+            budget.window_start,
+            budget.period,
+            budget.period_seconds,
+            now,
+        )
+    }
+
+    /// Batch read-only verification helper for multi-budget pre-checks (Issue #590).
+    ///
+    /// Evaluates every [`BudgetCheckRequest`] in a single invocation without
+    /// mutating storage, accumulating repeated references to the same budget id
+    /// so split legs cannot exceed the effective ceiling. Returns a structured
+    /// [`BatchBudgetCheckResult`] naming the first failing budget and its
+    /// deterministic [`Error`] code, or `all_passed: true`.
+    pub fn verify_budgets_batch(
+        env: Env,
+        checks: Vec<BudgetCheckRequest>,
+    ) -> Result<BatchBudgetCheckResult, Error> {
+        if checks.len() > MAX_BATCH_TOKENS {
+            return Err(Error::InvalidInput);
+        }
+
+        let now = env.ledger().timestamp();
+        let mut seen_ids: Vec<String> = Vec::new(&env);
+        let mut seen_totals: Vec<i128> = Vec::new(&env);
+
+        for idx in 0..checks.len() {
+            let req = checks.get(idx).unwrap();
+            let check_res: Result<(), Error> = (|| {
+                require_non_empty(&req.budget_id)?;
+                require_positive_amount(req.amount)?;
+                let mut budget = Self::load(&env, &req.budget_id)?;
+                Self::require_active(&budget)?;
+                if now < budget.window_start {
+                    return Err(Error::BudgetNotActive);
+                }
+                if budget.expires_at != 0 && now >= budget.expires_at {
+                    return Err(Error::BudgetExpired);
+                }
+                Self::validate_window(&budget)?;
+                Self::window_transition(&env, &mut budget, &req.budget_id, false)?;
+
+                // Accumulate cumulative requested amount per budget_id within this batch.
+                let mut existing_pos: Option<u32> = None;
+                for j in 0..seen_ids.len() {
+                    if seen_ids.get(j).unwrap() == req.budget_id {
+                        existing_pos = Some(j);
+                        break;
+                    }
+                }
+                let cumulative = match existing_pos {
+                    Some(pos) => {
+                        let next = safe_add(seen_totals.get(pos).unwrap(), req.amount)?;
+                        seen_totals.set(pos, next);
+                        next
+                    }
+                    None => {
+                        seen_ids.push_back(req.budget_id.clone());
+                        seen_totals.push_back(req.amount);
+                        req.amount
+                    }
+                };
+
+                if !budget.allow_deficit {
+                    let rem = Self::effective_remaining(&budget)?;
+                    if cumulative > rem {
+                        return Err(Error::SpendingLimitExceeded);
+                    }
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = check_res {
+                return Ok(BatchBudgetCheckResult {
+                    all_passed: false,
+                    failed_index: idx,
+                    failed_budget_id: req.budget_id,
+                    error_code: err.code(),
+                });
+            }
+        }
+
+        Ok(BatchBudgetCheckResult {
+            all_passed: true,
+            failed_index: u32::MAX,
+            failed_budget_id: String::from_str(&env, ""),
+            error_code: 0,
+        })
+    }
+
     // --- internal helpers ---
     fn load(env: &Env, id: &String) -> Result<Budget, Error> {
         env.storage()
@@ -1268,13 +1476,16 @@ impl BudgetContract {
         }
         Ok(budget)
     }
-    /// Limits and rollover caps are non-negative (0 is a valid, closed budget).
+    /// Budget limits are strictly positive (0 is not allowed).
     ///
-    /// Delegates to the shared guard so "non-negative" means the same thing
-    /// here as in the policy contract, and so both return [`Error::InvalidAmount`]
-    /// for the same input.
+    /// Rejects zero and negative amounts with [`Error::InvalidAmount`].
     fn require_valid_limit(limit: i128) -> Result<(), Error> {
-        require_non_negative_amount(limit)
+        require_positive_amount(limit)
+    }
+
+    /// Rollover settings are non-negative (0 means disabled/uncapped).
+    fn require_valid_rollover_setting(value: i128) -> Result<(), Error> {
+        require_non_negative_amount(value)
     }
     /// Archiving is terminal: no administrative change may revive a budget.
     fn require_not_archived(budget: &Budget) -> Result<(), Error> {
@@ -1389,7 +1600,8 @@ impl BudgetContract {
     ///   the current period;
     /// - when the window has lapsed with rollover **enabled**, the carry is
     ///   the `rollover_bps` percentage of the unspent remainder of
-    ///   `limit + rollover_credit`, plus one full base limit per fully idle
+    ///   `limit + rollover_credit`, plus the configured rollover percentage
+    ///   of the base limit per fully idle
     ///   period inside a multi-period gap, then clamped once more to the
     ///   effective cap. Rollover does not compound: only the immediately
     ///   preceding period contributes its remainder (the deliberate design
@@ -1424,9 +1636,9 @@ impl BudgetContract {
                 is_due: false,
             });
         }
-        let elapsed = now.saturating_sub(budget.window_start);
+        let elapsed = checked_sub_u64(now, budget.window_start)?;
         // Whole periods to settle. `window` is non-zero, so this is >= 1.
-        let periods = (elapsed / window) as i128;
+        let periods = checked_div_u64(elapsed, window)? as i128;
         // Bounded catch-up (Issue #447). Refuse an unbounded gap with a
         // dedicated, deterministic code rather than walking an arbitrary number
         // of periods or silently clamping the accumulated allowance. Because
@@ -1435,7 +1647,8 @@ impl BudgetContract {
             return Err(Error::BUDGET_ROLLOVER_EXCEEDED);
         }
 
-        // The current period's remainder, plus one full base limit for every
+        // The closing period's remainder, plus the configured rollover
+        // percentage of the base limit for every
         // further period that came and went entirely untouched. `leftover`
         // already accounts for any credit carried into this window because
         // the period's capacity is `limit + rollover_credit`. Re-adding the
@@ -1459,13 +1672,11 @@ impl BudgetContract {
             // with `allow_deficit` is handled by the deficit arm above.)
             let unspent = if leftover > 0 { leftover } else { 0 };
             let cap = Self::effective_rollover_cap(budget)?;
-            // The carry is the `rollover_bps` percentage of the unspent
-            // remainder, clamped to the effective cap in the same step by the
-            // shared calculation (mirroring `window_transition`).
             let mut credit = calculate_budget_rollover(unspent, budget.rollover_bps, cap)?;
             if periods > 1 {
+                // Accumulate each fully idle period after the closing period.
                 let idle = safe_sub(periods, 1)?;
-                credit = Self::accrue_idle_periods(credit, budget, idle)?;
+                credit = Self::accrue_idle_periods(credit, budget, idle, cap)?;
                 credit = Self::apply_cap(credit, cap);
             }
             credit
@@ -1519,10 +1730,7 @@ impl BudgetContract {
             Some(w) => w,
             None => return Ok(false),
         };
-        let end = budget
-            .window_start
-            .checked_add(window)
-            .ok_or(Error::Overflow)?;
+        let end = checked_add_u64(budget.window_start, window)?;
         Ok(now >= end)
     }
 
@@ -1559,13 +1767,11 @@ impl BudgetContract {
     /// either indicates corrupted state).
     fn validate_window(budget: &Budget) -> Result<(), Error> {
         if budget.spent < 0 || budget.limit < 0 || budget.rollover_credit < 0 {
-            return Err(Error::InvalidTimeWindow);
+            return Err(Error::BUDGET_PERIOD_INVALID);
         }
         if let Some(window) = Self::window_of(budget.period, budget.period_seconds) {
-            budget
-                .window_start
-                .checked_add(window)
-                .ok_or(Error::InvalidTimeWindow)?;
+            checked_add_u64(budget.window_start, window)
+                .map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
         }
         Ok(())
     }
@@ -1581,10 +1787,8 @@ impl BudgetContract {
     /// Build a [`WindowStatus`] for `budget` after `periods` rollovers.
     fn window_status_of(budget: &Budget, periods: u64) -> Result<WindowStatus, Error> {
         let window_end = match Self::window_of(budget.period, budget.period_seconds) {
-            Some(window) => budget
-                .window_start
-                .checked_add(window)
-                .ok_or(Error::InvalidTimeWindow)?,
+            Some(window) => checked_add_u64(budget.window_start, window)
+                .map_err(|_| Error::BUDGET_PERIOD_INVALID)?,
             None => 0,
         };
         Ok(WindowStatus {
@@ -1634,7 +1838,13 @@ impl BudgetContract {
         }
         let periods = outcome.periods as i128;
         let window = Self::window_of(budget.period, budget.period_seconds)
-            .ok_or(Error::InvalidTimeWindow)?;
+            .ok_or(Error::BUDGET_PERIOD_INVALID)?;
+        let advance =
+            checked_mul_u64(outcome.periods, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        let next_window_start = checked_add_u64(budget.window_start, advance)
+            .map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        let next_window_end =
+            checked_add_u64(next_window_start, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
         let capacity = safe_add(budget.limit, budget.rollover_credit)?;
         let spent = budget.spent;
         let went_into_deficit = budget.allow_deficit && spent > capacity;
@@ -1655,9 +1865,7 @@ impl BudgetContract {
         budget.spent = 0;
         // Re-anchor to the period boundary, not to `now`, so windows never
         // drift away from the schedule the budget was granted on.
-        budget.window_start = budget
-            .window_start
-            .saturating_add((periods as u64).saturating_mul(window));
+        budget.window_start = next_window_start;
         if publish {
             let action = if went_into_deficit {
                 symbol_short!("deficit")
@@ -1710,7 +1918,7 @@ impl BudgetContract {
                 periods as u64,
                 spent,
                 budget.window_start,
-                budget.window_start.saturating_add(window),
+                next_window_end,
             );
         }
         Ok(())
@@ -1722,11 +1930,19 @@ impl BudgetContract {
     /// the cap immediately afterwards, so a budget left dormant for a very long
     /// stretch settles at its cap rather than becoming permanently unusable.
     /// An uncapped budget uses checked math and surfaces [`Error::Overflow`].
-    fn accrue_idle_periods(credit: i128, budget: &Budget, idle: i128) -> Result<i128, Error> {
-        if budget.rollover_cap != 0 {
-            return Ok(credit.saturating_add(budget.limit.saturating_mul(idle)));
+    fn accrue_idle_periods(
+        credit: i128,
+        budget: &Budget,
+        idle: i128,
+        cap: i128,
+    ) -> Result<i128, Error> {
+        let per_period = calculate_budget_rollover(budget.limit, budget.rollover_bps, 0)?;
+        if cap != 0 {
+            return Ok(credit
+                .saturating_add(per_period.saturating_mul(idle))
+                .min(cap));
         }
-        safe_add(credit, safe_mul(budget.limit, idle)?)
+        safe_add(credit, safe_mul(per_period, idle)?)
     }
 
     /// Per-asset counterpart of [`Self::window_transition`].
@@ -1789,20 +2005,81 @@ impl BudgetContract {
         events::asset_budget_reset(env, budget_id, token, limit);
     }
 
-    /// Guard that rejects an expired budget.
+    /// Guard that rejects an expired budget. Reports
+    /// [`Error::BudgetWindowExpired`] (Issue #776), the deterministic name for
+    /// a spend attempted after `expires_at` has passed; wire-identical to
+    /// [`Error::BudgetExpired`] (44).
     fn require_not_expired(env: &Env, budget: &Budget) -> Result<(), Error> {
         let now = env.ledger().timestamp();
         if budget.expires_at != 0 && now >= budget.expires_at {
-            return Err(Error::BudgetExpired);
+            return Err(Error::BudgetWindowExpired);
         }
         Ok(())
     }
     /// Reject use of a scheduled budget before its inclusive start timestamp.
+    /// Reports [`BudgetError::BudgetWindowNotStarted`] (Issue #776), the
+    /// deterministic name for a spend attempted before `window_start`;
+    /// wire-identical to [`BudgetError::BudgetNotActive`] (45).
     fn require_started(env: &Env, budget: &Budget) -> Result<(), BudgetError> {
         if env.ledger().timestamp() < budget.window_start {
-            return Err(BudgetError::BudgetNotActive);
+            return Err(BudgetError::BudgetWindowNotStarted);
         }
         Ok(())
+    }
+    /// Publish [`events::budget_utilization_warning`] when a spend moved the
+    /// period's spend from below a level in
+    /// [`events::BUDGET_UTILIZATION_WARNING_BPS`] to at or above it. Only the
+    /// highest level crossed is announced. The level is recorded against the
+    /// period's `window_start`, so a release followed by another spend cannot
+    /// announce the same level twice in one period; storage is touched only
+    /// when a level is actually crossed.
+    fn warn_on_utilization(
+        env: &Env,
+        budget_id: &String,
+        budget: &Budget,
+        before: i128,
+        ceiling: i128,
+    ) {
+        if ceiling <= 0 {
+            return;
+        }
+        let mut crossed = 0i128;
+        for bps in events::BUDGET_UTILIZATION_WARNING_BPS {
+            let Ok(mark) = Self::percentage_of_limit(ceiling, bps) else {
+                return;
+            };
+            if before < mark && budget.spent >= mark {
+                crossed = bps;
+            }
+        }
+        if crossed == 0 {
+            return;
+        }
+        let key = DataKey::UtilizationWarning(budget_id.clone());
+        if let Some((window_start, level)) = env.storage().persistent().get::<_, (u64, i128)>(&key)
+        {
+            if window_start == budget.window_start && level >= crossed {
+                return;
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&key, &(budget.window_start, crossed));
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        events::budget_utilization_warning(
+            env,
+            BudgetUtilizationWarning {
+                budget_id: budget_id.clone(),
+                threshold_bps: crossed,
+                spent: budget.spent,
+                ceiling,
+                window_start: budget.window_start,
+            },
+        );
     }
     fn bump(env: &Env, id: &String) {
         env.storage().persistent().extend_ttl(
@@ -1830,6 +2107,124 @@ impl BudgetContract {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pure deterministic period rollover validation helpers (Issue #682).
+// ---------------------------------------------------------------------------
+impl BudgetContract {
+    /// Resolve the window length in seconds for a `(period, period_seconds)` pair.
+    ///
+    /// Returns `Ok(None)` for [`Period::None`] (one-shot budgets), `Ok(Some(secs))`
+    /// for valid recurring periods, and `Err(Error::BUDGET_PERIOD_INVALID)` when
+    /// [`Period::Custom`] has a zero-second interval.
+    pub fn resolve_period_duration(
+        period: Period,
+        period_seconds: u64,
+    ) -> Result<Option<u64>, Error> {
+        match period {
+            Period::None => Ok(None),
+            Period::Daily => Ok(Some(constants::SECONDS_PER_DAY)),
+            Period::Weekly => Ok(Some(constants::SECONDS_PER_WEEK)),
+            Period::Monthly => Ok(Some(constants::SECONDS_PER_MONTH)),
+            Period::Custom => {
+                if period_seconds == 0 {
+                    Err(Error::BUDGET_PERIOD_INVALID)
+                } else {
+                    Ok(Some(period_seconds))
+                }
+            }
+        }
+    }
+
+    /// Compute the exclusive upper boundary (`window_start + duration`) of a
+    /// budget period using checked `u64` arithmetic.
+    ///
+    /// Returns `Ok(0)` for non-recurring budgets ([`Period::None`]), and
+    /// `Err(Error::BUDGET_PERIOD_INVALID)` if the period is malformed or if
+    /// `window_start + duration` overflows `u64`.
+    pub fn compute_period_boundary(
+        window_start: u64,
+        period: Period,
+        period_seconds: u64,
+    ) -> Result<u64, Error> {
+        match Self::resolve_period_duration(period, period_seconds)? {
+            None => Ok(0),
+            Some(window) => {
+                checked_add_u64(window_start, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)
+            }
+        }
+    }
+
+    /// Deterministically validate period rollover boundaries for `(window_start,
+    /// period, period_seconds)` at ledger timestamp `now`.
+    ///
+    /// Rules enforced using [`astroid_shared::math`] checked `u64` arithmetic:
+    /// - Half-open windows `[window_start, window_start + duration)`: `now` equal
+    ///   to the window end belongs to the next period (`rollover_due == true`).
+    /// - Premature timestamps (`now < window_start`) fail with
+    ///   [`Error::BudgetNotActive`].
+    /// - Malformed periods (zero-second `Custom`) or any future boundary overflow
+    ///   (`window_start + duration`, `periods * duration`, `next_window_start`, or
+    ///   `next_window_end` overflowing `u64`) fail with
+    ///   [`Error::BUDGET_PERIOD_INVALID`].
+    /// - Multi-period skips exceeding [`MAX_ROLLOVER_PERIODS`] fail with
+    ///   [`Error::BUDGET_ROLLOVER_EXCEEDED`].
+    pub fn validate_period_rollover_boundaries(
+        window_start: u64,
+        period: Period,
+        period_seconds: u64,
+        now: u64,
+    ) -> Result<PeriodRolloverValidation, Error> {
+        let Some(window) = Self::resolve_period_duration(period, period_seconds)? else {
+            if now < window_start {
+                return Err(Error::BudgetNotActive);
+            }
+            return Ok(PeriodRolloverValidation {
+                current_window_start: window_start,
+                next_window_start: window_start,
+                next_window_end: 0,
+                periods_elapsed: 0,
+                rollover_due: false,
+            });
+        };
+
+        let window_end =
+            checked_add_u64(window_start, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        if now < window_start {
+            return Err(Error::BudgetNotActive);
+        }
+        if now < window_end {
+            return Ok(PeriodRolloverValidation {
+                current_window_start: window_start,
+                next_window_start: window_start,
+                next_window_end: window_end,
+                periods_elapsed: 0,
+                rollover_due: false,
+            });
+        }
+
+        let elapsed = checked_sub_u64(now, window_start)?;
+        let periods_elapsed = checked_div_u64(elapsed, window)?;
+        if periods_elapsed > MAX_ROLLOVER_PERIODS {
+            return Err(Error::BUDGET_ROLLOVER_EXCEEDED);
+        }
+
+        let advance =
+            checked_mul_u64(periods_elapsed, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        let next_window_start =
+            checked_add_u64(window_start, advance).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+        let next_window_end =
+            checked_add_u64(next_window_start, window).map_err(|_| Error::BUDGET_PERIOD_INVALID)?;
+
+        Ok(PeriodRolloverValidation {
+            current_window_start: window_start,
+            next_window_start,
+            next_window_end,
+            periods_elapsed,
+            rollover_due: true,
+        })
+    }
+}
 // ---------------------------------------------------------------------------
 // Shared interface implementation used by other contracts (e.g. Treasury).
 // ---------------------------------------------------------------------------
@@ -1837,7 +2232,7 @@ impl BudgetContract {
 impl BudgetInterface for BudgetContract {
     /// Debit `amount` from the budget. Applies any pending period transition
     /// first, then enforces `spent + amount <= limit + rollover_credit`, else
-    /// [`Error::BudgetLimitReached`].
+    /// the granular window/total refusal (see the module's error-code table).
     fn consume(
         env: Env,
         caller: Address,
@@ -1860,13 +2255,16 @@ impl BudgetInterface for BudgetContract {
         } else {
             capacity
         };
-        let new_spent = safe_add(budget.spent, amount).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
+        let new_spent =
+            checked_add_spend(budget.spent, amount).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         if new_spent > ceiling {
             // With deficit allowed and no prior deficit, the first overspend is
             // permitted — it becomes the carried-forward deficit.
             if budget.allow_deficit && budget.deficit_amount == 0 {
+                let before = budget.spent;
                 budget.spent = new_spent;
                 Self::store(&env, &budget_id, &budget);
+                Self::warn_on_utilization(&env, &budget_id, &budget, before, capacity);
                 // Checked: a genuine i128 overflow surfaces as [`Error::Overflow`]
                 // instead of a panic; a negative result (deficit) is expected.
                 let remaining =
@@ -1878,13 +2276,26 @@ impl BudgetInterface for BudgetContract {
             let remaining =
                 safe_sub(ceiling, budget.spent).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
             events::budget_exceeded(&env, &budget_id, amount, remaining);
-            return Err(BudgetError::BUDGET_LIMIT_EXCEEDED);
+            // Granular refusal: a recurring window's limit replenishes at the
+            // next boundary, so the caller can wait out the breach; a
+            // non-recurring budget is drained for good once its ceiling is
+            // hit. The generic ceiling-breach code (49) stays published for
+            // consumers that still decode it.
+            return Err(
+                if Self::window_of(budget.period, budget.period_seconds).is_some() {
+                    BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
+                } else {
+                    BudgetError::BUDGET_TOTAL_EXCEEDED
+                },
+            );
         }
+        let before = budget.spent;
         budget.spent = new_spent;
         Self::store(&env, &budget_id, &budget);
         let remaining =
             safe_sub(ceiling, budget.spent).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         events::budget_consumed(&env, &budget_id, amount, remaining);
+        Self::warn_on_utilization(&env, &budget_id, &budget, before, ceiling);
         if remaining <= 0 {
             events::budget_exhausted(&env, &budget_id, None, budget.spent, ceiling);
         }

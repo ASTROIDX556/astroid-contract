@@ -179,6 +179,44 @@ fn standard_policy_violation_event_emitted() {
     assert_event(&env, "PolicyViolation");
 }
 
+/// Issue #621: a policy violation on `check_transfer` must also publish the
+/// richer [`astroid_shared::events::PolicyViolationDetail`] event, naming the
+/// violated rule's sub-reason alongside the exact asset, recipient and amount
+/// that were attempted, so an off-chain indexer or dashboard gets immediate,
+/// structured visibility into why the transaction was blocked.
+#[test]
+fn policy_violation_detail_event_carries_rule_and_attempted_parameters() {
+    use astroid_shared::events::PolicyViolationDetail;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let asset = Address::generate(&env);
+    let recip = Address::generate(&env);
+    let policy_id = String::from_str(&env, "max_txn");
+    let attempted_amount: i128 = 1_000_001;
+
+    let _ = p.try_check_transfer(&policy_id, &asset, &recip, &attempted_amount);
+
+    let want_topic: Val = Symbol::new(&env, "viol_dtl").into_val(&env);
+    let data = env
+        .events()
+        .all()
+        .iter()
+        .find(|(_, topics, _)| topics.contains(want_topic))
+        .map(|(_, _, data)| data)
+        .expect("PolicyViolationDetail event must be emitted on a rejected transaction");
+
+    let detail: PolicyViolationDetail = TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!(detail.policy_id, policy_id);
+    assert_eq!(detail.asset, asset);
+    assert_eq!(detail.recipient, recip);
+    assert_eq!(detail.amount, attempted_amount);
+    // The violated rule's sub-reason is named, not collapsed to a generic code.
+    assert_eq!(detail.reason, Symbol::new(&env, "above_max"));
+}
+
 // --- Merchant blacklist tests ---
 
 #[test]
@@ -5416,4 +5454,826 @@ fn policy_limits_reject_negative_amounts_but_keep_the_zero_sentinel() {
         p.try_rotate_policy(&owner, &zero, &BytesN::from_array(&env, &[3; 32]), &-1,),
         Err(Ok(Error::InvalidAmount))
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #585: authorization checks for policy update and revocation functions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unauthorized_caller_cannot_update_or_revoke_policy_rules() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    p.set_allowance(&owner, &pid, &asset, &1_000, &0);
+    p.set_agent_spend_limit(&owner, &pid, &agent, &100, &500);
+    let rule = vec![&env, leaf_amount(RuleOp::MaxAmount, 500, &env)];
+    p.set_composite_rule(&owner, &pid, &rule);
+    p.add_policy_rule(&owner, &pid, &rule);
+
+    assert_eq!(
+        p.try_rotate_policy(&stranger, &pid, &BytesN::from_array(&env, &[9; 32]), &200),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_set_enabled(&stranger, &pid, &false),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_set_rule_combination_strategy(&stranger, &pid, &PolicyCombinationStrategy::Any),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_set_transfer_window(&stranger, &pid, &3600, &7200, &0b1111111),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_allowance(&stranger, &pid, &asset),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_agent_spend_limit(&stranger, &pid, &agent),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_clear_composite_rule(&stranger, &pid),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_policy_rule(&stranger, &pid, &0),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_clear_policy_rules(&stranger, &pid),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+}
+
+#[test]
+fn other_policy_owner_cannot_revoke_foreign_blacklist_entries() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner_a = Address::generate(&env);
+    let owner_b = Address::generate(&env);
+    let p = setup(&env, &owner_a);
+    let pid_a = String::from_str(&env, "max_txn");
+    let pid_b = String::from_str(&env, "other_policy");
+    p.register_policy(
+        &owner_b,
+        &pid_b,
+        &BytesN::from_array(&env, &[4; 32]),
+        &1_000,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let bad_addr = Address::generate(&env);
+    let bad_merchant = Address::generate(&env);
+    let bad_cat = String::from_str(&env, "gambling");
+
+    p.add_blacklist(&owner_a, &pid_a, &bad_addr);
+    p.add_merchant_blacklist(&owner_a, &pid_a, &bad_merchant);
+    p.add_category_blacklist(&owner_a, &pid_a, &bad_cat);
+
+    // Owner of policy B must not be able to revoke entries owned by policy A.
+    assert_eq!(
+        p.try_remove_blacklist(&owner_b, &pid_b, &bad_addr),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_from_blocklist(&owner_b, &pid_b, &bad_addr),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_merchant_blacklist(&owner_b, &pid_b, &bad_merchant),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+    assert_eq!(
+        p.try_remove_category_blacklist(&owner_b, &pid_b, &bad_cat),
+        Err(Ok(Error::PolicyUnauthorizedSigner))
+    );
+
+    // Original policy owner can still revoke them cleanly.
+    p.remove_blacklist(&owner_a, &pid_a, &bad_addr);
+    p.remove_merchant_blacklist(&owner_a, &pid_a, &bad_merchant);
+    p.remove_category_blacklist(&owner_a, &pid_a, &bad_cat);
+}
+
+#[test]
+#[should_panic]
+fn policy_update_panics_without_caller_auth() {
+    let env = Env::default();
+    let owner = Address::generate(&env);
+    let id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &id);
+    client.initialize();
+    // Without mocked auth, register_policy must trap at owner.require_auth().
+    client.register_policy(
+        &owner,
+        &String::from_str(&env, "no_auth"),
+        &BytesN::from_array(&env, &[1; 32]),
+        &100,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #587: deterministic PolicyExpired error code and event structure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn policy_duration_expiry_boundary_and_event() {
+    use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::{Symbol, TryFromVal};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "time_bounded");
+
+    p.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[5; 32]),
+        &1_000,
+        &None,
+        &None,
+        &1_000,
+        &None,
+    );
+
+    // One second before expiry: permitted.
+    env.ledger().with_mut(|l| l.timestamp = 999);
+    p.check_transfer(&pid, &asset, &recipient, &100);
+    p.check_transaction_pipeline(&pid, &asset, &recipient, &100);
+
+    // Exact expiry boundary (now == expires_at): rejected with Error::PolicyExpired.
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    assert_eq!(
+        p.try_check_transfer(&pid, &asset, &recipient, &100),
+        Err(Ok(Error::PolicyExpired))
+    );
+    assert_eq!(
+        p.try_check_transaction_pipeline(&pid, &asset, &recipient, &100),
+        Err(Ok(Error::PolicyExpired))
+    );
+
+    // Past expiry (now > expires_at): evaluate_policy returns Denied(Expired)
+    // and emits the structured PolicyExpired event with (policy_id, expired_at, checked_at).
+    env.ledger().with_mut(|l| l.timestamp = 1_500);
+    let decision = p.evaluate_policy(
+        &pid,
+        &TransactionPayload {
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount: 100,
+        },
+    );
+    assert_eq!(decision.reason(), Some(PolicyDenialReason::Expired));
+
+    let expected_topic = Symbol::new(&env, "PolicyExpired");
+    let matched = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(_, topics, _)| {
+            topics.len() == 1
+                && Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                    == Some(expected_topic.clone())
+        })
+        .last();
+    let (_, _, data) = matched.expect("PolicyExpired event should be emitted");
+    let (ev_pid, ev_expired_at, ev_checked_at): (String, u64, u64) =
+        TryFromVal::try_from_val(&env, &data).expect("decode PolicyExpired payload");
+    assert_eq!(ev_pid, pid);
+    assert_eq!(ev_expired_at, 1_000);
+    assert_eq!(ev_checked_at, 1_500);
+}
+
+#[test]
+fn zero_expiry_policy_never_expires() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    env.ledger().with_mut(|l| l.timestamp = 9_999_999_999);
+    p.check_transfer(&pid, &asset, &recipient, &100);
+    p.check_transaction_pipeline(&pid, &asset, &recipient, &100);
+}
+
+// ---------------------------------------------------------------------------
+// Enhanced Standard Event Emission Tests (Issue #661)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn register_policy_emits_policy_created_event() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let contract_id = e.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&e, &contract_id);
+
+    let owner = Address::generate(&e);
+    let policy_id = String::from_str(&e, "policy-1");
+    let hash = BytesN::from_array(&e, &[0u8; 32]);
+
+    client.initialize();
+
+    // Clear any events from initialize
+    e.events().all();
+
+    // Register a policy and verify structured event is emitted
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
+    let events = e.events().all();
+    let policy_created_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::new(&e, "PolicyCreated") {
+                let (evt_policy_id, evt_owner): (String, Address) = data.clone().into_val(&e);
+                return evt_policy_id == policy_id && evt_owner == owner;
+            }
+        }
+        false
+    });
+
+    assert!(
+        policy_created_found,
+        "PolicyCreated event should be emitted"
+    );
+}
+
+#[test]
+fn set_enabled_emits_policy_modified_event() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let contract_id = e.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&e, &contract_id);
+
+    let owner = Address::generate(&e);
+    let policy_id = String::from_str(&e, "policy-1");
+    let hash = BytesN::from_array(&e, &[0u8; 32]);
+
+    client.initialize();
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
+    // Clear events from setup
+    e.events().all();
+
+    // Disable the policy and verify structured event
+    client.set_enabled(&owner, &policy_id, &false);
+
+    let events = e.events().all();
+    let policy_modified_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::new(&e, "PolicyModified") {
+                let (evt_policy_id, action, modified_by): (String, Symbol, Address) =
+                    data.clone().into_val(&e);
+                return evt_policy_id == policy_id && modified_by == owner;
+            }
+        }
+        false
+    });
+
+    assert!(
+        policy_modified_found,
+        "PolicyModified event should be emitted"
+    );
+}
+
+#[test]
+fn set_allowance_emits_policy_threshold_updated_event() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let contract_id = e.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&e, &contract_id);
+
+    let owner = Address::generate(&e);
+    let policy_id = String::from_str(&e, "policy-1");
+    let asset = Address::generate(&e);
+    let hash = BytesN::from_array(&e, &[0u8; 32]);
+
+    client.initialize();
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
+    // Clear events from setup
+    e.events().all();
+
+    // Set allowance and verify structured event
+    let limit = 1_000_000i128;
+    client.set_allowance(&owner, &policy_id, &asset, &limit, &0);
+
+    let events = e.events().all();
+    let threshold_updated_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::new(&e, "PolicyThresholdUpdated") {
+                let (evt_policy_id, evt_asset, old_limit, new_limit, evt_updated_by): (
+                    String,
+                    Address,
+                    i128,
+                    i128,
+                    Address,
+                ) = data.clone().into_val(&e);
+                return evt_policy_id == policy_id
+                    && evt_asset == asset
+                    && old_limit == 0
+                    && new_limit == limit
+                    && evt_updated_by == owner;
+            }
+        }
+        false
+    });
+
+    assert!(
+        threshold_updated_found,
+        "PolicyThresholdUpdated event should be emitted"
+    );
+}
+
+#[test]
+fn remove_allowance_emits_policy_revoked_event() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let contract_id = e.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&e, &contract_id);
+
+    let owner = Address::generate(&e);
+    let policy_id = String::from_str(&e, "policy-1");
+    let asset = Address::generate(&e);
+    let hash = BytesN::from_array(&e, &[0u8; 32]);
+
+    client.initialize();
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
+    // Create an allowance first
+    let limit = 1_000_000i128;
+    client.set_allowance(&owner, &policy_id, &asset, &limit, &0);
+
+    // Clear events from setup
+    e.events().all();
+
+    // Remove the allowance and verify structured event
+    client.remove_allowance(&owner, &policy_id, &asset);
+
+    let events = e.events().all();
+    let policy_revoked_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::new(&e, "PolicyRevoked") {
+                let (evt_policy_id, item_type, _item_id, evt_revoked_by): (
+                    String,
+                    Symbol,
+                    String,
+                    Address,
+                ) = data.clone().into_val(&e);
+                return evt_policy_id == policy_id && evt_revoked_by == owner;
+            }
+        }
+        false
+    });
+
+    assert!(
+        policy_revoked_found,
+        "PolicyRevoked event should be emitted"
+    );
+}
+
+#[test]
+fn set_transfer_window_emits_policy_modified_event() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let contract_id = e.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&e, &contract_id);
+
+    let owner = Address::generate(&e);
+    let policy_id = String::from_str(&e, "policy-1");
+    let hash = BytesN::from_array(&e, &[0u8; 32]);
+
+    client.initialize();
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
+    // Clear events from setup
+    e.events().all();
+
+    // Set transfer window and verify structured event
+    let start_time = 28_800u64; // 8 AM UTC
+    let end_time = 72_000u64; // 8 PM UTC
+    let window_days = 86_400u64; // 1 day
+
+    client.set_transfer_window(&owner, &policy_id, &start_time, &end_time, &window_days);
+
+    let events = e.events().all();
+    let policy_modified_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::new(&e, "PolicyModified") {
+                let (evt_policy_id, action, modified_by): (String, Symbol, Address) =
+                    data.clone().into_val(&e);
+                return evt_policy_id == policy_id && modified_by == owner;
+            }
+        }
+        false
+    });
+
+    assert!(
+        policy_modified_found,
+        "PolicyModified event should be emitted for transfer window"
+    );
+}
+
+#[test]
+fn set_rule_combination_strategy_emits_policy_modified_event() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let contract_id = e.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&e, &contract_id);
+
+    let owner = Address::generate(&e);
+    let policy_id = String::from_str(&e, "policy-1");
+    let hash = BytesN::from_array(&e, &[0u8; 32]);
+
+    client.initialize();
+    client.register_policy(&owner, &policy_id, &hash, &0, &None, &None, &0, &None);
+
+    // Clear events from setup
+    e.events().all();
+
+    // Update rule combination strategy and verify event
+    use crate::PolicyCombinationStrategy;
+    client.set_rule_combination_strategy(&owner, &policy_id, &PolicyCombinationStrategy::All);
+
+    let events = e.events().all();
+    let policy_modified_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&e, &topic_symbol) {
+            if sym == Symbol::new(&e, "PolicyModified") {
+                let (evt_policy_id, _action, modified_by): (String, Symbol, Address) =
+                    data.clone().into_val(&e);
+                return evt_policy_id == policy_id && modified_by == owner;
+            }
+        }
+        false
+    });
+
+    assert!(
+        policy_modified_found,
+        "PolicyModified event should be emitted for strategy change"
+    );
+}
+
+// Tests restored after #699 removed them.
+
+#[test]
+fn unauthorized_caller_cannot_mutate_policy() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let intruder = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    assert!(p.try_set_enabled(&intruder, &pid, &false).is_err());
+    assert!(p
+        .try_set_allowance(&intruder, &pid, &asset, &999, &0)
+        .is_err());
+}
+
+#[test]
+fn policy_rejection_emits_standardized_violation_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    p.set_allowance(&owner, &pid, &asset, &100, &0);
+    let decision = p.evaluate_policy(
+        &pid,
+        &TransactionPayload {
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount: 200,
+        },
+    );
+    assert!(decision.reason().is_some());
+    assert_eq!(
+        p.try_check_transfer(&pid, &asset, &recipient, &200),
+        Err(Ok(Error::AllowanceExceeded))
+    );
+
+    let has_violation = env.events().all().iter().any(|(_, topics, _)| {
+        !topics.is_empty()
+            && (Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                == Some(soroban_sdk::symbol_short!("policy"))
+                || Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                    == Some(Symbol::new(&env, "PolicyViolation")))
+    });
+    assert!(has_violation, "PolicyViolation event must be emitted");
+}
+
+// --- Issue #764: deterministic error codes and robust validation ---
+
+#[test]
+fn register_policy_rejects_a_negative_max_amount_with_invalid_policy_limit() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &id);
+    client.initialize();
+
+    let res = client.try_register_policy(
+        &owner,
+        &String::from_str(&env, "negative_limit"),
+        &BytesN::from_array(&env, &[1; 32]),
+        &-1,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+    // `INVALID_POLICY_LIMIT` is a named, wire-identical alias of
+    // `InvalidAmount` (12) — both tables decode the same code.
+    assert_eq!(res, Err(Ok(Error::InvalidAmount)));
+    assert_eq!(res, Err(Ok(Error::INVALID_POLICY_LIMIT)));
+}
+
+#[test]
+fn rotate_policy_rejects_a_negative_max_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    let res = p.try_rotate_policy(&owner, &pid, &BytesN::from_array(&env, &[7; 32]), &-5);
+    assert_eq!(res, Err(Ok(Error::INVALID_POLICY_LIMIT)));
+}
+
+#[test]
+fn set_allowance_rejects_a_negative_limit() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+    let asset = Address::generate(&env);
+
+    let res = p.try_set_allowance(&owner, &pid, &asset, &-100, &0);
+    assert_eq!(res, Err(Ok(Error::INVALID_POLICY_LIMIT)));
+}
+
+#[test]
+fn set_agent_spend_limit_rejects_negative_per_tx_and_daily_caps() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+    let agent = Address::generate(&env);
+
+    assert_eq!(
+        p.try_set_agent_spend_limit(&owner, &pid, &agent, &-1, &0),
+        Err(Ok(Error::INVALID_POLICY_LIMIT))
+    );
+    assert_eq!(
+        p.try_set_agent_spend_limit(&owner, &pid, &agent, &0, &-1),
+        Err(Ok(Error::INVALID_POLICY_LIMIT))
+    );
+}
+
+#[test]
+fn check_transfer_against_an_expired_policy_reports_expired_policy() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let id = env.register_contract(None, PolicyContract);
+    let client = PolicyContractClient::new(&env, &id);
+    client.initialize();
+    let pid = String::from_str(&env, "expiring");
+    // Register a policy that already expired at `env.ledger().timestamp()`.
+    let now = env.ledger().timestamp();
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[9; 32]),
+        &1_000,
+        &None,
+        &None,
+        &(now + 1),
+        &None,
+    );
+    env.ledger().set_timestamp(now + 2);
+
+    let res = client.try_check_transfer(&pid, &asset, &recipient, &10);
+    // `EXPIRED_POLICY` is a named, wire-identical alias of `PolicyExpired`
+    // (25) — both tables decode the same code.
+    assert_eq!(res, Err(Ok(Error::PolicyExpired)));
+    assert_eq!(res, Err(Ok(Error::EXPIRED_POLICY)));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #774: rule-parameter validation and approve/deny event emission.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_composite_rule_rejects_a_negative_max_amount_threshold() {
+    // A negative `MaxAmount` threshold can never be satisfied — every
+    // evaluated amount is strictly positive — so the leaf would silently
+    // deny every transfer it is composed into. Rejected at registration.
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "neg-max");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let mut tree: RuleTree = vec![&env];
+    tree.push_back(leaf_amount(RuleOp::MaxAmount, -1, &env));
+    let res = client.try_set_composite_rule(&owner, &pid, &tree);
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
+#[test]
+fn set_composite_rule_rejects_a_negative_min_amount_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "neg-min");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let mut tree: RuleTree = vec![&env];
+    tree.push_back(leaf_amount(RuleOp::MinAmount, -5, &env));
+    let res = client.try_set_composite_rule(&owner, &pid, &tree);
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
+#[test]
+fn set_composite_rule_accepts_a_zero_max_amount_threshold() {
+    // Zero remains a legitimate, deliberate "deny all transfers through this
+    // leaf" building block (e.g. composed with `Not`), unlike a negative
+    // threshold which can never be satisfied either way.
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "zero-max");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let mut tree: RuleTree = vec![&env];
+    tree.push_back(leaf_amount(RuleOp::MaxAmount, 0, &env));
+    client.set_composite_rule(&owner, &pid, &tree);
+    assert_eq!(client.get_composite_rule(&pid), tree);
+}
+
+#[test]
+fn add_policy_rule_also_rejects_a_negative_amount_threshold() {
+    // The rule-stack entry point shares `validate_rule_tree` with the
+    // composite tree, so the same guard applies there too.
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "stack-neg");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let mut tree: RuleTree = vec![&env];
+    tree.push_back(leaf_amount(RuleOp::MaxAmount, -100, &env));
+    let res = client.try_add_policy_rule(&owner, &pid, &tree);
+    assert_eq!(res, Err(Ok(Error::InvalidInput)));
+}
+
+#[test]
+fn check_transfer_emits_policy_approved_on_success() {
+    // Issue #774: the allowed counterpart of `PolicyViolation` — a consumer
+    // must be able to observe every evaluated transfer, not only its
+    // refusals.
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "approved-ok");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &0,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    client.check_transfer(&pid, &asset, &recipient, &250);
+
+    assert_event(&env, "PolicyApproved");
+    assert_no_event(&env, "PolicyViolation");
+
+    let expected_topic = Symbol::new(&env, "PolicyApproved");
+    let matched = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(_, topics, _)| {
+            topics.len() == 1
+                && Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                    == Some(expected_topic.clone())
+        })
+        .last();
+    let (_, _, data) = matched.expect("PolicyApproved event should be emitted");
+    let (ev_pid, ev_asset, ev_recipient, ev_amount): (String, Address, Address, i128) =
+        TryFromVal::try_from_val(&env, &data).expect("decode PolicyApproved payload");
+    assert_eq!(ev_pid, pid);
+    assert_eq!(ev_asset, asset);
+    assert_eq!(ev_recipient, recipient);
+    assert_eq!(ev_amount, 250);
+}
+
+#[test]
+fn check_transfer_does_not_emit_policy_approved_when_denied() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let client = setup(&env, &owner);
+    let pid = String::from_str(&env, "denied-no-approve");
+    client.register_policy(
+        &owner,
+        &pid,
+        &BytesN::from_array(&env, &[1; 32]),
+        &100,
+        &None,
+        &None,
+        &0,
+        &None,
+    );
+
+    let res = client.try_check_transfer(&pid, &asset, &recipient, &500);
+    assert_eq!(res, Err(Ok(Error::PolicyConstraintUnmet)));
+    assert_no_event(&env, "PolicyApproved");
+    assert_event(&env, "PolicyViolation");
 }

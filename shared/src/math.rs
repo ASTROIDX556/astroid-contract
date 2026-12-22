@@ -157,6 +157,16 @@ pub fn safe_add(a: i128, b: i128) -> Result<i128, Error> {
     a.checked_add(b).or_overflow()
 }
 
+/// Safely add a proposed expenditure to current spent totals for budget tracking.
+/// Returns [`Error::InvalidAmount`] if either current spent or proposed spend is negative,
+/// and [`Error::Overflow`] on overflow.
+pub fn checked_add_spend(current_spent: i128, proposed_spend: i128) -> Result<i128, Error> {
+    if current_spent < 0 || proposed_spend < 0 {
+        return Err(Error::InvalidAmount);
+    }
+    current_spent.checked_add(proposed_spend).or_overflow()
+}
+
 /// Checked `i128` subtraction. Returns [`Error::Overflow`] on underflow.
 pub fn safe_sub(a: i128, b: i128) -> Result<i128, Error> {
     a.checked_sub(b).or_overflow()
@@ -732,6 +742,39 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Deterministic budget limit checking (Issue #607)
+// ---------------------------------------------------------------------------
+
+/// Checked budget debit: verifies `requested_spend` does not exceed the
+/// remaining `current_balance` and returns the balance that would remain.
+///
+/// Unlike [`checked_balance_sub`], which reports a plain [`Error::InsufficientFunds`]
+/// / [`Error::InvalidAmount`], this is the dedicated entry point for budget
+/// allocation checks: it reports the budget-specific [`Error::BudgetExceeded`]
+/// (`BUDGET_EXCEEDED`) so callers can distinguish "this spend would exceed the
+/// organization's budget" from a generic balance shortfall.
+///
+/// A zero `requested_spend` always succeeds (a no-op spend), including against
+/// a zero balance. Spending exactly the remaining balance succeeds and leaves
+/// zero remaining. Negative operands are rejected with [`Error::InvalidAmount`]
+/// — neither a negative balance nor a negative spend request is ever
+/// legitimate. The subtraction itself can never underflow: it only runs after
+/// the limit check has already proven `requested_spend <= current_balance`.
+///
+/// # Errors
+/// - [`Error::InvalidAmount`]: `current_balance < 0` or `requested_spend < 0`.
+/// - [`Error::BudgetExceeded`]: `requested_spend > current_balance`.
+pub fn checked_sub_budget(current_balance: i128, requested_spend: i128) -> Result<i128, Error> {
+    if current_balance < 0 || requested_spend < 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if requested_spend > current_balance {
+        return Err(Error::BudgetExceeded);
+    }
+    current_balance.checked_sub(requested_spend).or_overflow()
+}
+
+// ---------------------------------------------------------------------------
 // Budget rollover calculations
 // ---------------------------------------------------------------------------
 
@@ -807,6 +850,18 @@ mod tests {
         assert_eq!(safe_add(0, i128::MAX), Ok(i128::MAX));
         assert_eq!(safe_add(i128::MAX, 1), Err(Error::Overflow));
         assert_eq!(safe_add(i128::MIN, -1), Err(Error::Overflow));
+    }
+
+    #[test]
+    fn checked_add_spend_edge_cases() {
+        assert_eq!(checked_add_spend(100, 50), Ok(150));
+        assert_eq!(checked_add_spend(0, 0), Ok(0));
+        assert_eq!(checked_add_spend(100, 0), Ok(100));
+        assert_eq!(checked_add_spend(i128::MAX, 0), Ok(i128::MAX));
+        assert_eq!(checked_add_spend(i128::MAX, 1), Err(Error::Overflow));
+        assert_eq!(checked_add_spend(-10, 50), Err(Error::InvalidAmount));
+        assert_eq!(checked_add_spend(10, -5), Err(Error::InvalidAmount));
+        assert_eq!(checked_add_spend(-1, -1), Err(Error::InvalidAmount));
     }
 
     #[test]
@@ -1090,6 +1145,25 @@ mod tests {
             verify_batch_allowance_iter([100i128, 200, 300], [100i128, 200]),
             Err(Error::InvalidInput)
         );
+    }
+
+    #[test]
+    fn checked_sub_budget_exact_limit_zero_and_underflow() {
+        // Exact limit: spending precisely the remaining balance succeeds and
+        // leaves zero.
+        assert_eq!(checked_sub_budget(1_000, 1_000), Ok(0));
+        // Zero-amount spend is always a no-op, even against a zero balance.
+        assert_eq!(checked_sub_budget(500, 0), Ok(500));
+        assert_eq!(checked_sub_budget(0, 0), Ok(0));
+        // Attempting to spend more than the available budget deterministically
+        // reports BUDGET_EXCEEDED, not a generic overflow/insufficient-funds code.
+        assert_eq!(checked_sub_budget(100, 101), Err(Error::BudgetExceeded));
+        assert_eq!(checked_sub_budget(0, 1), Err(Error::BudgetExceeded));
+        // Negative operands are malformed input, not a budget violation.
+        assert_eq!(checked_sub_budget(-1, 10), Err(Error::InvalidAmount));
+        assert_eq!(checked_sub_budget(10, -1), Err(Error::InvalidAmount));
+        // Ordinary within-budget spend leaves the correct remainder.
+        assert_eq!(checked_sub_budget(1_000, 400), Ok(600));
     }
 
     #[test]

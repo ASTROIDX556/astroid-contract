@@ -3159,3 +3159,343 @@ fn test_validate_multisig_threshold_quorum_not_met() {
     let res = validate_multisig_threshold(&env, &signers, &approvals, 5);
     assert_eq!(res, Err(Error::QuorumNotMet));
 }
+
+#[test]
+fn verify_signer_weights_entrypoint_pass_fail_and_duplicate_592() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, MultiSigContract);
+    let client = MultiSigContractClient::new(&env, &contract_id);
+
+    let s1 = Address::generate(&env);
+    let s2 = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    let signers = vec![
+        &env,
+        SignerWeight {
+            address: s1.clone(),
+            weight: 2,
+        },
+        SignerWeight {
+            address: s2.clone(),
+            weight: 3,
+        },
+    ];
+    client.initialize(&signers, &4);
+
+    // Pass: combined distinct signer weights (2 + 3 = 5 >= 4).
+    let ok_approvals = vec![&env, s1.clone(), s2.clone()];
+    assert_eq!(client.verify_signer_weights(&ok_approvals), 5);
+
+    // Fail: insufficient weight (3 < 4).
+    let low_approvals = vec![&env, s2.clone()];
+    assert_eq!(
+        client.try_verify_signer_weights(&low_approvals),
+        Err(Ok(Error::QuorumNotMet))
+    );
+
+    // Fail: duplicate signer cannot double-count weight (2 + 2 rejected).
+    let dup_approvals = vec![&env, s1.clone(), s1.clone()];
+    assert_eq!(
+        client.try_verify_signer_weights(&dup_approvals),
+        Err(Ok(Error::AlreadySigned))
+    );
+
+    // Fail: non-member signer rejected.
+    let bad_approvals = vec![&env, s2.clone(), outsider];
+    assert_eq!(
+        client.try_verify_signer_weights(&bad_approvals),
+        Err(Ok(Error::NotASigner))
+    );
+}
+
+// --- Issue #584: proposal lifecycle events ---
+
+use astroid_shared::events::{
+    ProposalLifecycle, PROPOSAL_STAGE_APPROVED, PROPOSAL_STAGE_CREATED, PROPOSAL_STAGE_EXECUTED,
+};
+
+/// Every `("proposal", "lifecycle", id)` payload for `proposal_id` currently
+/// in the event log.
+fn lifecycle_events(env: &Env, proposal_id: u64) -> std::vec::Vec<ProposalLifecycle> {
+    let category: Val = symbol_short!("proposal").into_val(env);
+    let action: Val = Symbol::new(env, "lifecycle").into_val(env);
+    env.events()
+        .all()
+        .iter()
+        .filter(|(_, topics, _)| {
+            topics.len() == 3 && topics.contains(category) && topics.contains(action)
+        })
+        .map(|(_, _, data)| ProposalLifecycle::try_from_val(env, &data).unwrap())
+        .filter(|e| e.proposal_id == proposal_id)
+        .collect()
+}
+
+fn lifecycle_stage(env: &Env, proposal_id: u64, stage: Symbol) -> Option<ProposalLifecycle> {
+    lifecycle_events(env, proposal_id)
+        .into_iter()
+        .find(|e| e.stage == stage)
+}
+
+#[test]
+fn proposal_creation_approval_and_execution_emit_lifecycle_events() {
+    let h = setup(&[1, 1, 1], 2);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    assert_eq!(
+        lifecycle_stage(&h.env, id, PROPOSAL_STAGE_CREATED),
+        Some(ProposalLifecycle {
+            proposal_id: id,
+            actor: h.signers[0].clone(),
+            stage: PROPOSAL_STAGE_CREATED,
+            approval_weight: 1,
+            threshold: 2,
+            executed: false,
+        })
+    );
+    assert_event(&h.env, symbol_short!("proposal"), symbol_short!("created"));
+
+    h.client.approve(&h.signers[1], &id);
+    assert_eq!(
+        lifecycle_stage(&h.env, id, PROPOSAL_STAGE_APPROVED),
+        Some(ProposalLifecycle {
+            proposal_id: id,
+            actor: h.signers[1].clone(),
+            stage: PROPOSAL_STAGE_APPROVED,
+            approval_weight: 2,
+            threshold: 2,
+            executed: false,
+        })
+    );
+
+    h.client.execute(&h.signers[2], &id);
+    assert_eq!(
+        lifecycle_stage(&h.env, id, PROPOSAL_STAGE_EXECUTED),
+        Some(ProposalLifecycle {
+            proposal_id: id,
+            actor: h.signers[2].clone(),
+            stage: PROPOSAL_STAGE_EXECUTED,
+            approval_weight: 2,
+            threshold: 2,
+            executed: true,
+        })
+    );
+    assert_event(&h.env, symbol_short!("proposal"), symbol_short!("executed"));
+}
+
+#[test]
+fn batch_approvals_emit_one_lifecycle_event_per_approval() {
+    let h = setup(&[1, 1, 1], 3);
+    let first = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    let second = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    h.client.approve_batch(&vec![
+        &h.env,
+        ba(&h.signers[1], first),
+        ba(&h.signers[1], second),
+    ]);
+    for id in [first, second] {
+        let approved =
+            lifecycle_stage(&h.env, id, PROPOSAL_STAGE_APPROVED).expect("approval lifecycle event");
+        assert_eq!(approved.actor, h.signers[1]);
+        assert_eq!(approved.approval_weight, 2);
+        assert_eq!(approved.threshold, 3);
+        assert!(!approved.executed);
+    }
+}
+
+#[test]
+fn a_failed_execution_emits_no_lifecycle_event() {
+    let h = setup(&[1, 1, 1], 3);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    assert_eq!(
+        h.client.try_execute(&h.signers[0], &id),
+        Err(Ok(Error::InsufficientWeight))
+    );
+    assert_eq!(lifecycle_stage(&h.env, id, PROPOSAL_STAGE_EXECUTED), None);
+}
+
+#[test]
+fn test_validate_multisig_threshold_duplicate_signer_rejected() {
+    let env = Env::default();
+    let s1 = Address::generate(&env);
+
+    let signers = vec![
+        &env,
+        SignerWeight {
+            address: s1.clone(),
+            weight: 1,
+        },
+    ];
+
+    let approvals = vec![&env, s1.clone(), s1.clone()];
+    let res = validate_multisig_threshold(&env, &signers, &approvals, 1);
+    assert_eq!(res, Err(Error::AlreadySigned));
+}
+
+#[test]
+fn readded_signer_old_approval_does_not_resurrect() {
+    let h = setup(&[1, 2, 2, 2], 4);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    assert_eq!(h.client.approve(&h.signers[1], &id), 3);
+
+    h.client.remove_signer(&h.signers[0], &h.signers[1]);
+    h.client.add_signer(&h.signers[0], &h.signers[1], &3);
+
+    // The pre-removal ballot is gone: 1 (proposer) is short of 4 even though
+    // the re-added signer now weighs 3.
+    assert_eq!(
+        h.client.try_execute(&h.signers[0], &id),
+        Err(Ok(Error::InsufficientWeight))
+    );
+    assert_eq!(h.client.approve(&h.signers[1], &id), 4);
+    h.client.execute(&h.signers[0], &id);
+    assert!(h.client.get_proposal(&id).executed);
+}
+
+#[test]
+fn readded_signer_old_rejection_does_not_block_voting() {
+    let h = setup(&[1, 2, 2, 2], 4);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    h.client.reject(&h.signers[1], &id);
+
+    h.client.remove_signer(&h.signers[0], &h.signers[1]);
+    h.client.add_signer(&h.signers[0], &h.signers[1], &2);
+
+    assert_eq!(h.client.approve(&h.signers[1], &id), 3);
+    assert_eq!(
+        h.client.try_approve(&h.signers[1], &id),
+        Err(Ok(Error::AlreadySigned))
+    );
+}
+
+#[test]
+fn signer_removal_keeps_votes_on_settled_proposals() {
+    let h = setup(&[2, 2, 2], 4);
+    let id = h.client.propose(
+        &h.signers[0],
+        &symbol_short!("payment"),
+        &payload(&h.env),
+        &0,
+    );
+    h.client.approve(&h.signers[1], &id);
+    h.client.execute(&h.signers[0], &id);
+
+    h.client.remove_signer(&h.signers[0], &h.signers[2]);
+    let p = h.client.get_proposal(&id);
+    assert!(p.executed);
+    assert_eq!(p.approval_weight, 4);
+}
+
+/// Issue #725: the emergency lock must stop every signer-set/threshold
+/// mutation, not just proposal creation/approval/execution. Before this fix,
+/// `add_signer`, `remove_signer`, `set_threshold` and `finalize_threshold`
+/// were reachable while the lock was engaged.
+#[test]
+fn emergency_lock_blocks_signer_and_threshold_mutations() {
+    let h = setup(&[1, 1, 1], 2);
+    h.client.set_emergency_lock(&h.signers[0], &true);
+    assert!(h.client.is_locked());
+
+    let new_signer = Address::generate(&h.env);
+    assert_eq!(
+        h.client.try_add_signer(&h.signers[0], &new_signer, &1),
+        Err(Ok(Error::EmergencyLock))
+    );
+    assert_eq!(
+        h.client.try_remove_signer(&h.signers[0], &h.signers[2]),
+        Err(Ok(Error::EmergencyLock))
+    );
+    assert_eq!(
+        h.client.try_set_threshold(&h.signers[0], &3),
+        Err(Ok(Error::EmergencyLock))
+    );
+
+    // Unlock, propose a threshold change, re-lock before it can finalize.
+    h.client.set_emergency_lock(&h.signers[0], &false);
+    h.client.set_threshold(&h.signers[0], &3);
+    h.client.set_emergency_lock(&h.signers[0], &true);
+    assert_eq!(
+        h.client.try_finalize_threshold(&h.signers[0]),
+        Err(Ok(Error::EmergencyLock))
+    );
+
+    // Every mutation succeeds again once the lock is released.
+    h.client.set_emergency_lock(&h.signers[0], &false);
+    h.client.add_signer(&h.signers[0], &new_signer, &1);
+    assert_eq!(h.client.get_signers().len(), 4);
+    h.client.remove_signer(&h.signers[0], &new_signer);
+    assert_eq!(h.client.get_signers().len(), 3);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #616: strict multi-signature threshold verification — active signer
+// membership at snapshot time, duplicate-signer rejection in one approval
+// batch, and a dedicated error code.
+//
+// The suite above already covers this extensively (e.g.
+// `duplicate_signer_rejected_on_init`, `double_approval_rejected`,
+// `duplicate_approval_cannot_stack_weight`, `non_signer_cannot_propose_or_approve`,
+// `approval_from_removed_signer_no_longer_counts`,
+// `removed_signer_approval_does_not_count_in_batch`); this test pins the
+// issue's literal acceptance criteria — duplicate signers within a single
+// batch, and a removed signer failing the active-membership check — against
+// the dedicated error codes it asks for.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verify_signer_weights_rejects_duplicate_signers_in_one_batch() {
+    let h = setup(&[2, 2, 2], 3);
+    let batch = vec![&h.env, h.signers[0].clone(), h.signers[0].clone()];
+    assert_eq!(
+        h.client.try_verify_signer_weights(&batch),
+        Err(Ok(Error::AlreadySigned))
+    );
+}
+
+#[test]
+fn verify_signer_weights_rejects_a_signer_removed_since_the_snapshot() {
+    let h = setup(&[2, 2, 2], 3);
+    h.client.remove_signer(&h.signers[0], &h.signers[2]);
+    let batch = vec![&h.env, h.signers[2].clone()];
+    assert_eq!(
+        h.client.try_verify_signer_weights(&batch),
+        Err(Ok(Error::NotASigner))
+    );
+}
+
+#[test]
+fn verify_signer_weights_accepts_the_current_active_signer_set() {
+    let h = setup(&[2, 2, 2], 3);
+    let batch = vec![&h.env, h.signers[0].clone(), h.signers[1].clone()];
+    assert_eq!(h.client.verify_signer_weights(&batch), 4);
+}

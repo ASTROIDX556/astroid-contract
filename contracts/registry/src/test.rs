@@ -3619,24 +3619,27 @@ fn multi_admin_and_multisig_contract_upgrade_authorization() {
     let h1 = hash(&h.env, 201);
     let h2 = hash(&h.env, 202);
 
-    // Stranger attempting upgrade is rejected with Unauthorized at Gate 1
+    // While a multisig governance contract is configured, any non-multisig caller
+    // (stranger or direct admin) is rejected at Gate 1 with UnauthorizedUpgrade (#589).
     assert_eq!(
         h.member.try_upgrade(&stranger, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
-    // Admin2 is authorized at Gate 1; if hash is unapproved, rejected with Unauthorized
     assert_eq!(
         h.member.try_upgrade(&admin2, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
-    // Member approves Wasm hash for Organization
+    // Member approves Wasm hash for Organization via admin2
     h.member
         .add_approved_wasm(&admin2, &ModuleKind::Organization, &h1);
 
-    // Admin2 passes Gate 1 (auth and approval); fails at Gate 2 (NotFound in version map)
-    assert_eq!(h.member.try_upgrade(&admin2, &h1), Err(Ok(Error::NotFound)));
+    // Even with an approved hash, direct admin2 upgrade is rejected while multisig is set
+    assert_eq!(
+        h.member.try_upgrade(&admin2, &h1),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
 
     // Multisig passes Gate 1: if hash unapproved, Unauthorized
     assert_eq!(
@@ -3654,17 +3657,22 @@ fn multi_admin_and_multisig_contract_upgrade_authorization() {
         Err(Ok(Error::NotFound))
     );
 
-    // Removing admin2 revokes their upgrade authorization; fails at Gate 1 even for approved hash
+    // Removing admin2 keeps them rejected while multisig is still configured
     h.member.remove_admin(&h.admin, &admin2);
     assert_eq!(
         h.member.try_upgrade(&admin2, &h1),
-        Err(Ok(Error::Unauthorized))
+        Err(Ok(Error::UnauthorizedUpgrade))
     );
 
     // Removing multisig revokes multisig upgrade authorization
     h.member.remove_multisig(&h.admin);
     assert_eq!(
         h.member.try_upgrade(&multisig, &h2),
+        Err(Ok(Error::Unauthorized))
+    );
+    // And removed admin2 remains unauthorized even after multisig is removed
+    assert_eq!(
+        h.member.try_upgrade(&admin2, &h1),
         Err(Ok(Error::Unauthorized))
     );
 }
@@ -4385,4 +4393,221 @@ fn validate_upgrade_enforces_wallet_upgrade_hook() {
             .try_upgrade_module(&h.owner, &h.org, &ModuleKind::Wallet, &2),
         Err(Ok(Error::InvalidUpgradeAddress))
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #586: persistent storage TTL extension on registry reads/writes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persistent_storage_ttl_is_extended_during_core_registry_reads() {
+    use astroid_shared::constants::{PERSISTENT_BUMP_AMOUNT, PERSISTENT_LIFETIME_THRESHOLD};
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let h = setup_path();
+    let contract_id = h.client.address.clone();
+    let module_key = DataKey::Module(h.org.clone(), ModuleKind::Wallet);
+    let org_key = DataKey::Org(h.org.clone());
+
+    // Advance ledger past the lifetime threshold so entries drop below threshold
+    // and would expire if not extended.
+    let advance = PERSISTENT_BUMP_AMOUNT - PERSISTENT_LIFETIME_THRESHOLD + 100;
+    h.env.ledger().with_mut(|l| l.sequence_number += advance);
+
+    let ttl_before = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&module_key)
+    });
+    assert!(ttl_before <= PERSISTENT_LIFETIME_THRESHOLD);
+
+    // Core read refreshes the module persistent TTL.
+    let resolved = h.client.get_module_address(&h.org, &ModuleKind::Wallet);
+    assert_eq!(resolved, h.v1);
+
+    let ttl_after = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&module_key)
+    });
+    assert!(
+        ttl_after >= PERSISTENT_BUMP_AMOUNT,
+        "expected module TTL >= {PERSISTENT_BUMP_AMOUNT}, got {ttl_after}"
+    );
+
+    // Role lookup refreshes the org persistent TTL.
+    let _ = h.client.get_role(&h.org, &h.owner);
+    let org_ttl_after = h.env.as_contract(&contract_id, || {
+        h.env.storage().persistent().get_ttl(&org_key)
+    });
+    assert!(
+        org_ttl_after >= PERSISTENT_BUMP_AMOUNT,
+        "expected org TTL >= {PERSISTENT_BUMP_AMOUNT}, got {org_ttl_after}"
+    );
+}
+
+#[test]
+fn registry_upgrade_requires_registered_multisig_caller_589() {
+    let (env, client, admin) = setup();
+    let multisig = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let target_hash = hash(&env, 77);
+
+    // Configure upgrade authority and approve target wasm for Organization.
+    client.set_upgrade_authority(&admin, &admin, &client.address);
+    client.add_approved_wasm(&admin, &ModuleKind::Organization, &target_hash);
+
+    // Register designated multisig governance contract.
+    client.set_multisig(&admin, &multisig);
+    assert_eq!(client.get_multisig(), Some(multisig.clone()));
+
+    // Direct owner/admin invocation is rejected with UnauthorizedUpgrade.
+    assert_eq!(
+        client.try_upgrade(&admin, &target_hash),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
+
+    // Stranger invocation is also rejected with UnauthorizedUpgrade.
+    assert_eq!(
+        client.try_upgrade(&stranger, &target_hash),
+        Err(Ok(Error::UnauthorizedUpgrade))
+    );
+
+    // Multisig caller passes Gate 1 (authorization) and proceeds to Gate 2
+    // (version map lookup -> NotFound when no Organization version is published yet,
+    // proving authorization succeeded for multisig).
+    assert_eq!(
+        client.try_upgrade(&multisig, &target_hash),
+        Err(Ok(Error::NotFound))
+    );
+}
+
+#[test]
+fn registry_double_initialization_rejected() {
+    let (_env, client, admin) = setup();
+    let res = client.try_initialize(&admin);
+    assert_eq!(res, Err(Ok(Error::AlreadyInitialized)));
+}
+
+fn zero_account(env: &Env) -> Address {
+    Address::from_string(&String::from_str(
+        env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ))
+}
+
+fn zero_contract(env: &Env) -> Address {
+    Address::from_string(&String::from_str(
+        env,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+    ))
+}
+
+#[test]
+fn register_org_rejects_zero_owner() {
+    let (env, client, admin) = setup();
+    let org = String::from_str(&env, "acme");
+    for zero in [zero_account(&env), zero_contract(&env)] {
+        assert_eq!(
+            client.try_register_org(&admin, &org, &zero),
+            Err(Ok(Error::InvalidAddress))
+        );
+    }
+    assert_eq!(client.try_get_org_owner(&org), Err(Ok(Error::NotFound)));
+}
+
+#[test]
+fn set_org_owner_rejects_zero_owner() {
+    let (env, client, _admin, org, owner) = setup_org();
+    for zero in [zero_account(&env), zero_contract(&env)] {
+        assert_eq!(
+            client.try_set_org_owner(&owner, &org, &zero),
+            Err(Ok(Error::InvalidAddress))
+        );
+    }
+    assert_eq!(client.get_org_owner(&org), owner);
+}
+
+#[test]
+fn grant_role_rejects_zero_account() {
+    let (env, client, _admin, org, owner) = setup_org();
+    let zero = zero_account(&env);
+    assert_eq!(
+        client.try_grant_role(&owner, &org, &zero, &RegistryRole::PolicyManager),
+        Err(Ok(Error::InvalidAddress))
+    );
+    assert_eq!(client.get_role(&org, &zero), None);
+}
+
+#[test]
+fn register_module_rejects_zero_contract() {
+    let (env, client, _admin, org, owner) = setup_org();
+    assert_eq!(
+        client.try_register_module(&owner, &org, &ModuleKind::Policy, &zero_contract(&env)),
+        Err(Ok(Error::InvalidAddress))
+    );
+}
+
+#[test]
+fn register_org_rejects_duplicate_and_non_admin() {
+    let (env, client, admin, org, _owner) = setup_org();
+    let other = Address::generate(&env);
+    assert_eq!(
+        client.try_register_org(&admin, &org, &other),
+        Err(Ok(Error::AlreadyExists))
+    );
+    let org2 = String::from_str(&env, "other");
+    assert_eq!(
+        client.try_register_org(&other, &org2, &other),
+        Err(Ok(Error::Unauthorized))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #609: exhaustive RBAC unit tests — unauthorized mutation attempts,
+// admin key rotation, and invalid/duplicate module registrations.
+//
+// The suite above already covers this surface extensively (e.g.
+// `non_admin_cannot_register_org`, `admin_rotation`, `only_the_current_admin_can_rotate_the_authority`,
+// `register_org_rejects_duplicate_and_non_admin`, `register_module_rejects_zero_contract`,
+// `unauthorized_accounts_are_rejected`, `unauthorized_upgrade_attempts_are_rejected`); this
+// test pins the issue's literal acceptance criteria (unauthorized mutation,
+// a rotated admin's old key losing authority, and duplicate module
+// registration) together in one place.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rbac_unauthorized_mutation_rotation_and_duplicate_module_are_all_rejected() {
+    let (env, client, admin) = setup();
+    let org = String::from_str(&env, "acme");
+    let owner = Address::generate(&env);
+    client.register_org(&admin, &org, &owner);
+
+    // Unauthorized mutation attempt: a non-owner, non-admin caller cannot
+    // register a module for someone else's org.
+    let intruder = Address::generate(&env);
+    let module_addr = env.register_contract(None, RegistryContract);
+    assert_eq!(
+        client.try_register_module(&intruder, &org, &ModuleKind::Treasury, &module_addr),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // The rightful owner succeeds.
+    client.register_module(&owner, &org, &ModuleKind::Treasury, &module_addr);
+
+    // Invalid/duplicate module registration: registering the same org+kind
+    // pair again fails deterministically.
+    assert_eq!(
+        client.try_register_module(&owner, &org, &ModuleKind::Treasury, &module_addr),
+        Err(Ok(Error::ModuleAlreadyRegistered))
+    );
+
+    // Admin key rotation: after the admin is rotated, the old admin can no
+    // longer perform admin-gated actions, and the new admin can.
+    let new_admin = Address::generate(&env);
+    client.set_admin(&admin, &new_admin);
+
+    let org2 = String::from_str(&env, "beta");
+    let owner2 = Address::generate(&env);
+    assert_eq!(
+        client.try_register_org(&admin, &org2, &owner2),
+        Err(Ok(Error::Unauthorized))
+    );
+    client.register_org(&new_admin, &org2, &owner2);
 }

@@ -77,7 +77,10 @@ fn test_multisig_proposal_complete_lifecycle() {
         &timing,
     );
 
-    assert_eq!(h.proposal_client.state(&proposal_id), ProposalState::Pending);
+    assert_eq!(
+        h.proposal_client.state(&proposal_id),
+        ProposalState::Pending
+    );
 
     let s0 = h.signers.get(0).unwrap();
     let s1 = h.signers.get(1).unwrap();
@@ -127,7 +130,10 @@ fn test_multisig_proposal_threshold_edge_cases() {
     // Approver 0 (weight 2) + Approver 2 (weight 1) = 3 (exact threshold met)
     h.proposal_client.approve(&s0, &proposal_id);
     h.proposal_client.approve(&s2, &proposal_id);
-    assert_eq!(h.proposal_client.state(&proposal_id), ProposalState::Approved);
+    assert_eq!(
+        h.proposal_client.state(&proposal_id),
+        ProposalState::Approved
+    );
 
     // Execution succeeds
     h.proposal_client.execute(&h.proposer, &proposal_id);
