@@ -185,7 +185,9 @@ so indexers decode one format across contracts.
 |---|---|---|
 | `("escrow", "fund_rel", escrow_id)` | `EscrowSettlement { escrow_id, recipient, amount, timestamp }` | `release`, `override_release` |
 | `("escrow", "fund_ref", escrow_id)` | `EscrowSettlement { escrow_id, recipient, amount, timestamp }` | `refund`, `refund_timelock`, `cancel`, `reclaim` |
-| `("EscrowCreated",)` | `(escrow_id, sender, recipient, assets, deadline)` | creation paths |
+| `("escrow", "created", escrow_id)` | `(sender, recipient, assets, deadline)` | `create`, `create_with_refund_window`, `create_with_release_condition`, `create_timelock`, `create_scheduled`, `initialize_timelock` |
+| `("escrow", "funded", escrow_id)` | `(sender, amount)` | `create*` (when funds are pulled in), `fund` |
+| `("EscrowCreated",)` | `(escrow_id, sender, recipient, assets, deadline)` | the same paths as `created`; published once per escrow (`fund` does not repeat it) |
 | `("EscrowReleased",)` | `(escrow_id, recipient, assets)` | `release`, `override_release` |
 | `("EscrowRefunded",)` | `(escrow_id, sender, assets)` | refund / cancel / reclaim paths |
 | `("transfer", "executed")` | `(from, to, asset, amount)` | `release`, `override_release`, `withdraw`, `claim`, `cancel`, `reclaim`, milestone payouts |
