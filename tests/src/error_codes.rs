@@ -29,17 +29,17 @@ use astroid_wallet::WalletContract;
 /// Written out literally rather than derived from [`Error::ALL`], because the
 /// point of this test is to catch the table being renumbered — deriving it
 /// would make that failure impossible to observe.
-const ALL_CODES: [u32; 79] = [
+const ALL_CODES: [u32; 84] = [
     1, 2, 3, 4, 5, 6, // generic / lifecycle
     10, 11, 12, // value / arithmetic
     20, 21, 22, 23, 24, 25, 26, 27, 28, 29, // policy
-    30, 31, 32, 33, 34, 35, 36, 37, 38, // registry
-    40, 41, 42, 43, 44, 46, 47, 48, 49, // budget
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, // registry
+    40, 41, 42, 43, 44, 45, 46, 47, 48, 49, // budget
     50, 51, 52, 53, 54, 55, 56, // wallet
     61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 90, 91, 92, 93, 94, // multisig / approvals
     71, 72, 73, 74, 75, 76, 78, 79, // proposal
     80, 81, 82, 83, 84, 85, 86, 87, 88, 89, // escrow + treasury (ascending)
-    95, 96, // escrow continuation + budget rollover
+    95, 96, 97, 98, 99, // escrow continuation + budget rollover/window/total/period
 ];
 
 /// Codes that were part of an earlier revision and must never come back: a
@@ -123,14 +123,75 @@ fn a_budget_refusal_reaches_the_caller_as_its_canonical_code() {
     let token = Address::generate(&env);
     let res = budget.try_check_and_record_spend(&admin, &live, &token, &1);
     // The budget reports through its own `BudgetError` enum (so the budget's
-    // scheduled-start code can exist without crowding the shared 50). The
-    // codes it carries are the canonical ones, so decode it the way the host
-    // does and compare against the shared table.
+    // scheduled-start and window/total codes can exist alongside the shared
+    // table). The codes it carries are the canonical ones, so decode it the
+    // way the host does and compare against the shared table.
     let wire = match res {
         Err(Ok(e)) => soroban_sdk::Error::from(e).get_code(),
         other => panic!("expected a contract error, got {:?}", other),
     };
     assert_eq!(wire, Error::AssetNotAuthorized.code());
+
+    // The three granular budget refusals reach the caller as their exact
+    // published codes: a recurring window breach (97), an absolute depletion
+    // of a one-shot envelope (98), and a scheduled budget that has not opened
+    // yet (45). Each is asserted on the decoded wire form, and each stays
+    // distinct from the generic ceiling-breach code (49).
+    let daily = String::from_str(&env, "daily");
+    budget.allocate(
+        &admin,
+        &daily,
+        &1_000,
+        &astroid_budget::Period::Daily,
+        &false,
+        &0,
+    );
+    budget.consume(&admin, &daily, &1_000);
+    let wire = match budget.try_consume(&admin, &daily, &1) {
+        Err(Ok(e)) => soroban_sdk::Error::from(e).get_code(),
+        other => panic!("expected a contract error, got {:?}", other),
+    };
+    assert_eq!(wire, Error::BUDGET_DAILY_LIMIT_EXCEEDED.code());
+
+    let total = String::from_str(&env, "total");
+    budget.allocate(
+        &admin,
+        &total,
+        &1_000,
+        &astroid_budget::Period::None,
+        &false,
+        &0,
+    );
+    budget.consume(&admin, &total, &1_000);
+    let wire = match budget.try_consume(&admin, &total, &1) {
+        Err(Ok(e)) => soroban_sdk::Error::from(e).get_code(),
+        other => panic!("expected a contract error, got {:?}", other),
+    };
+    assert_eq!(wire, Error::BUDGET_TOTAL_EXCEEDED.code());
+
+    let pending = String::from_str(&env, "pending");
+    budget.allocate_scheduled(
+        &admin,
+        &pending,
+        &1_000,
+        &astroid_budget::Period::None,
+        &false,
+        &10_000,
+        &0,
+    );
+    let wire = match budget.try_consume(&admin, &pending, &1) {
+        Err(Ok(e)) => soroban_sdk::Error::from(e).get_code(),
+        other => panic!("expected a contract error, got {:?}", other),
+    };
+    assert_eq!(wire, Error::BUDGET_NOT_ACTIVE.code());
+    assert_ne!(
+        Error::BUDGET_DAILY_LIMIT_EXCEEDED.code(),
+        Error::BUDGET_TOTAL_EXCEEDED.code()
+    );
+    assert_ne!(
+        Error::BUDGET_TOTAL_EXCEEDED.code(),
+        Error::BUDGET_LIMIT_EXCEEDED.code()
+    );
 }
 
 #[test]
