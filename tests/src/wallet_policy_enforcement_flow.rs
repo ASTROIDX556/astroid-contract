@@ -14,7 +14,7 @@ use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{token, Address, BytesN, Env, String};
 
 const ORG: &str = "acme";
-const POLICY_ID: &str = "enforce";
+const POLICY_ID: &str = "active";
 const CAP: i128 = 10_000;
 
 #[test]
