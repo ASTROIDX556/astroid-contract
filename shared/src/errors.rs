@@ -788,6 +788,13 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
 
+    /// BUDGET_PERIOD_INVALID (Issue #682): named constant for a malformed or
+    /// unrepresentable budget rollover period (such as a zero-second custom
+    /// interval or a timestamp boundary overflow). Alias of
+    /// [`Error::InvalidTimeWindow`] (code 46).
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_PERIOD_INVALID: Error = Error::InvalidTimeWindow;
+
     /// PERIOD_NOT_ELAPSED (Issue #455): named constant when a periodic reset or rollover
     /// is attempted before the window has elapsed.
     #[allow(non_upper_case_globals)]
@@ -810,6 +817,14 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
 
+    /// ESCROW_NOT_READY (Issue #617): named constant for the beneficiary-facing
+    /// "claim/refund attempted before the release clock matured" refusal. A
+    /// named alias of [`Error::TimeLockActive`] (81) — the exact code `claim`
+    /// and `refund` already return for a premature call — so the wire value
+    /// every existing consumer decodes is unchanged.
+    #[allow(non_upper_case_globals)]
+    pub const ESCROW_NOT_READY: Error = Error::TimeLockActive;
+
     /// QUORUM_NOT_MET (Issue #459): the multisig's name for a verified quorum
     /// tally below the configured weight threshold. The explicit code is
     /// [`Error::QuorumNotMet`] (94), distinct from `THRESHOLD_NOT_MET` (61) and
@@ -822,6 +837,38 @@ impl Error {
     /// spending velocity breaches the wallet's configured guardrail.
     #[allow(non_upper_case_globals)]
     pub const VelocityExceeded: Error = Error::VelocityLimitExceeded;
+
+    /// INVALID_POLICY_LIMIT (Issue #764): named constant for a malformed
+    /// policy spending limit or threshold — a negative value where the
+    /// policy requires a non-negative one (`Policy::max_amount`, a
+    /// per-`(policy, asset)` allowance limit, or an agent per-transaction or
+    /// daily spend cap). A named alias of [`Error::InvalidAmount`] (12), so
+    /// the wire code every existing consumer already decodes for a rejected
+    /// policy parameter is unchanged.
+    #[allow(non_upper_case_globals)]
+    pub const INVALID_POLICY_LIMIT: Error = Error::InvalidAmount;
+
+    /// EXPIRED_POLICY (Issue #764): named constant for a policy whose
+    /// configured expiry has passed, so it refuses every spend. A named
+    /// alias of [`Error::PolicyExpired`] (25); no code changed.
+    #[allow(non_upper_case_globals)]
+    pub const EXPIRED_POLICY: Error = Error::PolicyExpired;
+
+    /// BUDGET_WINDOW_EXPIRED (Issue #776): the budget contract's deterministic
+    /// name for a spend attempted after the active time window has closed
+    /// (`now >= expires_at`). A named alias of [`Error::BudgetExpired`] (44),
+    /// so the wire code every existing consumer decodes is unchanged — the
+    /// shared error table sits at Soroban's 50-case spec limit, so no new
+    /// discriminant is minted for a case the table already covers exactly.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetWindowExpired: Error = Error::BudgetExpired;
+
+    /// BUDGET_WINDOW_NOT_STARTED (Issue #776): the budget contract's
+    /// deterministic name for a spend attempted before the scheduled window
+    /// has begun (`now < start_at`). A named alias of [`Error::BudgetNotActive`]
+    /// (45); the "not yet begun" counterpart to [`Error::BudgetWindowExpired`].
+    #[allow(non_upper_case_globals)]
+    pub const BudgetWindowNotStarted: Error = Error::BudgetNotActive;
 }
 
 /// Budget spend errors, kept separate from the protocol-wide error enum so
@@ -1045,9 +1092,27 @@ impl BudgetError {
     #[allow(non_upper_case_globals)]
     pub const BUDGET_EXCEEDED: BudgetError = BudgetError::BudgetLimitExceeded;
 
+    /// BUDGET_WINDOW_EXPIRED (Issue #776): named alias of
+    /// [`BudgetError::BudgetExpired`] (code 44) for the budget spend table,
+    /// matching [`Error::BudgetWindowExpired`] on the same wire code.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetWindowExpired: BudgetError = BudgetError::BudgetExpired;
+
+    /// BUDGET_WINDOW_NOT_STARTED (Issue #776): named alias of
+    /// [`BudgetError::BudgetNotActive`] (code 45) for the budget spend table,
+    /// matching [`Error::BudgetWindowNotStarted`] on the same wire code.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetWindowNotStarted: BudgetError = BudgetError::BudgetNotActive;
+
     /// INVALID_PERIOD (Issue #455): named constant for an invalid or non-recurring period.
     #[allow(non_upper_case_globals)]
     pub const INVALID_PERIOD: BudgetError = BudgetError::InvalidTimeWindow;
+
+    /// BUDGET_PERIOD_INVALID (Issue #682): named constant for a malformed or
+    /// unrepresentable budget rollover period. Mirrors
+    /// [`Error::BUDGET_PERIOD_INVALID`] (code 46).
+    #[allow(non_upper_case_globals)]
+    pub const BUDGET_PERIOD_INVALID: BudgetError = BudgetError::InvalidTimeWindow;
 
     /// PERIOD_NOT_ELAPSED (Issue #455): named constant when a periodic reset or rollover
     /// is attempted before the window has elapsed.
@@ -1247,11 +1312,13 @@ pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
 pub const BUDGET_ALLOCATION_EXCEEDED: Error = Error::BudgetLimitExceeded;
 pub const BUDGET_ALLOCATION_INVALID_AMOUNT: Error = Error::InvalidAmount;
 pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
+pub const BUDGET_PERIOD_INVALID: Error = Error::InvalidTimeWindow;
 pub const PERIOD_NOT_ELAPSED: Error = Error::TimelockNotExpired;
 pub const POLICY_DENIED: Error = Error::PolicyDenied;
 pub const UNAUTHORIZED_PRINCIPAL: Error = Error::Unauthorized;
 pub const ESCROW_EXPIRED: Error = Error::EscrowExpired;
 pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
+pub const ESCROW_NOT_READY: Error = Error::TimeLockActive;
 pub const MULTISIG_THRESHOLD_NOT_MET: Error = Error::ThresholdNotMet;
 pub const MULTISIG_DUPLICATE_SIGNER: Error = Error::AlreadySigned;
 pub const REGISTRY_ALREADY_INITIALIZED: Error = Error::AlreadyInitialized;

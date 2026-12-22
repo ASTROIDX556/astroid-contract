@@ -3616,6 +3616,63 @@ fn release_emits_standard_fund_released_event() {
     assert!(settlement_events(&h, ESCROW_FUNDS_REFUNDED, id).is_empty());
 }
 
+/// Issue #777 — `withdraw` (a partial vested release) publishes the same
+/// standardized `EscrowFundsReleased` event `release` does, carrying only the
+/// amount this call moved rather than the escrow's full configured assets.
+#[test]
+fn withdraw_emits_standard_fund_released_event_for_the_partial_amount() {
+    use astroid_shared::events::ESCROW_FUNDS_RELEASED;
+    let h = setup(10_000, 0);
+    let schedule = ReleaseSchedule {
+        release_type: ReleaseType::Linear,
+        start_time: START,
+        cliff_time: START + 200,
+        end_time: START + 1_000,
+    };
+    let id = h.client.create_scheduled(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &one_asset(&h, 10_000),
+        &schedule,
+        &(START + 1_000),
+        &String::from_str(&h.env, "linear"),
+    );
+
+    at(&h, START + 500);
+    h.client.withdraw(&h.recipient, &id, &3_000);
+
+    assert_single_settlement(
+        &h,
+        ESCROW_FUNDS_RELEASED,
+        id,
+        &h.recipient,
+        3_000,
+        START + 500,
+    );
+}
+
+/// Issue #777 — `claim` (the final vested release) publishes the same
+/// standardized event, for the amount it actually moved.
+#[test]
+fn claim_emits_standard_fund_released_event() {
+    use astroid_shared::events::ESCROW_FUNDS_RELEASED;
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+
+    at(&h, START + 100 + GRACE);
+    h.client.claim(&h.recipient, &id);
+
+    assert_single_settlement(
+        &h,
+        ESCROW_FUNDS_RELEASED,
+        id,
+        &h.recipient,
+        5_000,
+        START + 100 + GRACE,
+    );
+}
+
 #[test]
 fn override_release_emits_standard_fund_released_event() {
     use astroid_shared::events::ESCROW_FUNDS_RELEASED;
@@ -4546,5 +4603,334 @@ fn escrow_release_timeout_validation_enforces_window() {
     assert_eq!(
         h.client.try_release(&h.arbiter, &id2, &5_000),
         Err(Ok(Error::EscrowExpired))
+    );
+}
+
+/// Permissionless expiry cleanup for milestone escrows (Issue #606): unlike
+/// every other escrow shape, a milestone escrow had no permissionless path to
+/// reclaim its ledger footprint if the sender/arbiter never called
+/// `cancel_remaining_milestones`. `cleanup_expired_milestones` closes that gap.
+#[cfg(test)]
+mod cleanup_expired_milestones_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_expired_milestones_refunds_unreleased_remainder_and_frees_storage() {
+        let h = setup(10_000, 0);
+        let specs = vec![
+            &h.env,
+            milestone_spec(&h.env, "design", 4_000),
+            milestone_spec(&h.env, "build", 6_000),
+        ];
+        let id = deposit_milestones(&h, 10_000, START + 100, &specs);
+        h.client.release_milestone(&h.arbiter, &id, &0);
+        assert_eq!(balance(&h, &h.asset_a, &h.recipient), 4_000);
+
+        // Before the deadline, cleanup is refused.
+        assert_eq!(
+            h.client.try_cleanup_expired_milestones(&id),
+            Err(Ok(Error::EscrowNotExpired))
+        );
+
+        at(&h, START + 100);
+        h.client.cleanup_expired_milestones(&id);
+
+        // Only the unreleased 6,000 returns to the sender; the 4,000 already
+        // paid to the recipient for the completed milestone stays theirs.
+        assert_eq!(balance(&h, &h.asset_a, &h.sender), 6_000);
+        assert_eq!(balance(&h, &h.asset_a, &h.recipient), 4_000);
+        assert_eq!(balance(&h, &h.asset_a, &h.client.address), 0);
+        assert_eq!(h.client.try_get(&id), Err(Ok(Error::NotFound)));
+        assert_eq!(h.client.try_milestones(&id), Err(Ok(Error::NotFound)));
+    }
+
+    #[test]
+    fn cleanup_expired_milestones_is_a_pure_storage_reclaim_after_a_prior_cancel() {
+        let h = setup(10_000, 0);
+        let specs = vec![&h.env, milestone_spec(&h.env, "only", 10_000)];
+        let id = deposit_milestones(&h, 10_000, START + 100, &specs);
+
+        at(&h, START + 100);
+        // The sender already settled through the gated path.
+        h.client.cancel_remaining_milestones(&h.sender, &id);
+        assert_eq!(balance(&h, &h.asset_a, &h.sender), 10_000);
+
+        // A keeper reclaiming storage afterward must not refund a second time.
+        h.client.cleanup_expired_milestones(&id);
+        assert_eq!(balance(&h, &h.asset_a, &h.sender), 10_000);
+        assert_eq!(balance(&h, &h.asset_a, &h.client.address), 0);
+        assert_eq!(h.client.try_get(&id), Err(Ok(Error::NotFound)));
+    }
+
+    #[test]
+    fn cleanup_expired_milestones_rejects_a_non_milestone_escrow() {
+        let h = setup(5_000, 0);
+        let id = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+
+        at(&h, START + 100);
+        assert_eq!(
+            h.client.try_cleanup_expired_milestones(&id),
+            Err(Ok(Error::NotFound))
+        );
+    }
+
+    #[test]
+    fn cleanup_expired_milestones_rejects_a_fully_released_escrow() {
+        let h = setup(5_000, 0);
+        let specs = vec![&h.env, milestone_spec(&h.env, "only", 10_000)];
+        let id = deposit_milestones(&h, 5_000, START + 100, &specs);
+        h.client.release_milestone(&h.arbiter, &id, &0);
+        assert_eq!(h.client.get(&id).state, EscrowState::Released);
+
+        at(&h, START + 100);
+        assert_eq!(
+            h.client.try_cleanup_expired_milestones(&id),
+            Err(Ok(Error::EscrowAlreadySettled))
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #610: standardized error handling for escrow release conditions.
+// Issue #617: explicit ledger-timestamp validation in `claim` and `refund`.
+//
+// Both ask for deterministic, domain-specific errors (not generic codes) on
+// premature release, expired-window release, and double-release/refund, with
+// unit coverage simulating ledger-timestamp progression. The rest of this
+// file already exercises that surface extensively (e.g.
+// `refund_one_second_before_expiry_is_rejected`,
+// `refund_after_expiry_returns_funds_to_the_depositor`,
+// `timelock_cliff_rejects_early_withdraw_and_claims_post_maturity`,
+// `double_refund_is_rejected_without_a_second_payout`,
+// `release_after_refund_is_rejected`); these tests pin each issue's literal
+// acceptance criteria in one place and name the exact shared-error constants
+// the issues ask for.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expired_window_release_reports_the_standardized_expiry_error() {
+    // #610: "calling release after escrow expiration" must fail with the
+    // dedicated `EscrowExpired` / `ESCROW_EXPIRED` code.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE);
+    assert_eq!(
+        h.client.try_release(&h.arbiter, &id, &5_000),
+        Err(Ok(Error::EscrowExpired))
+    );
+    assert_eq!(Error::EscrowExpired, astroid_shared::errors::ESCROW_EXPIRED);
+    assert_eq!(Error::EscrowExpired as u32, 80);
+}
+
+#[test]
+fn double_release_is_rejected_with_an_explicit_state_error() {
+    // #610: "double-release attempts" must fail deterministically rather than
+    // silently moving funds twice.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE - 1);
+    h.client.release(&h.arbiter, &id, &5_000);
+    assert_eq!(
+        h.client.try_release(&h.arbiter, &id, &1),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+#[test]
+fn claim_entrypoint_validates_the_ledger_timestamp_before_and_after_maturity() {
+    // #617 acceptance criterion: "Add explicit ledger timestamp validation in
+    // `claim` ... within `contracts/escrow/src/lib.rs`", with coverage
+    // "simulating time progression via ledger bumps to verify successful
+    // claims after maturity and rejected claims before maturity."
+    let h = setup(10_000, 0);
+    let unlock_time = START + 1_000;
+    let id = h.client.create_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &one_asset(&h, 10_000),
+        &unlock_time,
+        &String::from_str(&h.env, "issue-617 claim"),
+    );
+
+    at(&h, unlock_time - 1);
+    assert_eq!(
+        h.client.try_claim(&h.recipient, &id),
+        Err(Ok(astroid_shared::errors::ESCROW_NOT_READY))
+    );
+
+    at(&h, unlock_time);
+    assert_eq!(h.client.claim(&h.recipient, &id), 10_000);
+    assert_eq!(h.client.get(&id).state, EscrowState::Released);
+}
+
+#[test]
+fn refund_entrypoint_validates_the_ledger_timestamp_before_and_after_expiry() {
+    // #617 acceptance criterion: "Add explicit ledger timestamp validation in
+    // `claim` and `refund` entrypoints", exercised here against `refund`.
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), DEADLINE, 0);
+
+    at(&h, DEADLINE - 1);
+    assert_eq!(
+        h.client.try_refund(&h.sender, &id),
+        Err(Ok(astroid_shared::errors::ESCROW_NOT_READY))
+    );
+
+    at(&h, DEADLINE + 1);
+    h.client.refund(&h.sender, &id);
+    assert_eq!(h.client.get(&id).state, EscrowState::Refunded);
+    assert_eq!(balances(&h), (5_000, 0, 0));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #668: one creation / funding event schema on every path
+// ---------------------------------------------------------------------------
+
+/// Data of every event this contract published in the last invocation whose
+/// topics are exactly `topics`.
+fn data_of<T: IntoVal<Env, Vec<Val>>>(h: &Harness, topics: T) -> std::vec::Vec<Val> {
+    let want: Vec<Val> = topics.into_val(&h.env);
+    h.env
+        .events()
+        .all()
+        .iter()
+        .filter(|(contract, t, _)| *contract == h.client.address && *t == want)
+        .map(|(_, _, data)| data)
+        .collect()
+}
+
+/// Asserts the standardized creation events of the last call: one
+/// `("escrow", "created", id)` event carrying `(sender, recipient, assets,
+/// deadline)`, one typed `EscrowCreated`, and (when `funded` is `Some`) one
+/// `("escrow", "funded", id)` event carrying `(sender, amount)`.
+fn assert_creation_events(
+    h: &Harness,
+    id: u64,
+    assets: &Vec<AssetAmount>,
+    deadline: u64,
+    funded: Option<i128>,
+) {
+    use soroban_sdk::TryFromVal;
+    let created = data_of(h, (symbol_short!("escrow"), symbol_short!("created"), id));
+    assert_eq!(created.len(), 1, "exactly one created event");
+    let got = <(Address, Address, Vec<AssetAmount>, u64)>::try_from_val(&h.env, &created[0])
+        .expect("created payload decodes");
+    assert_eq!(
+        got,
+        (
+            h.sender.clone(),
+            h.recipient.clone(),
+            assets.clone(),
+            deadline
+        )
+    );
+
+    let typed = data_of(h, (Symbol::new(&h.env, "EscrowCreated"),));
+    assert_eq!(typed.len(), 1, "exactly one typed EscrowCreated event");
+    let got = <(u64, Address, Address, Vec<AssetAmount>, u64)>::try_from_val(&h.env, &typed[0])
+        .expect("typed payload decodes");
+    assert_eq!(
+        got,
+        (
+            id,
+            h.sender.clone(),
+            h.recipient.clone(),
+            assets.clone(),
+            deadline
+        )
+    );
+
+    let fund = data_of(h, (symbol_short!("escrow"), symbol_short!("funded"), id));
+    match funded {
+        Some(amount) => {
+            assert_eq!(fund.len(), 1, "exactly one funded event");
+            let got = <(Address, i128)>::try_from_val(&h.env, &fund[0]).expect("funded decodes");
+            assert_eq!(got, (h.sender.clone(), amount));
+        }
+        None => assert!(fund.is_empty(), "no funded event before funding"),
+    }
+}
+
+#[test]
+fn create_emits_standard_created_and_funded_events() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let id = create(&h, &assets, START + 86_400, 0);
+    assert_creation_events(&h, id, &assets, START + 86_400, Some(10_000));
+}
+
+#[test]
+fn create_timelock_emits_the_same_created_schema_as_create() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let unlock = START + 1_000;
+    let id = h.client.create_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &unlock,
+        &String::from_str(&h.env, "tl"),
+    );
+    assert_creation_events(&h, id, &assets, unlock, Some(10_000));
+}
+
+#[test]
+fn create_scheduled_emits_the_same_created_schema_as_create() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let end = START + 1_000;
+    let schedule = ReleaseSchedule {
+        release_type: ReleaseType::Linear,
+        start_time: START,
+        cliff_time: START,
+        end_time: end,
+    };
+    let id = h.client.create_scheduled(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &schedule,
+        &end,
+        &String::from_str(&h.env, "sched"),
+    );
+    assert_creation_events(&h, id, &assets, end, Some(10_000));
+}
+
+#[test]
+fn initialize_then_fund_emits_created_once_and_funded_on_fund() {
+    use soroban_sdk::TryFromVal;
+    let h = setup(5_000, 0);
+    let assets = one_asset(&h, 5_000);
+    let unlock = START + 500;
+    let id = h.client.initialize_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &unlock,
+        &0,
+        &String::from_str(&h.env, "unfunded"),
+    );
+    assert_creation_events(&h, id, &assets, unlock, None);
+
+    h.client.fund(&h.sender, &id);
+    let fund = data_of(&h, (symbol_short!("escrow"), symbol_short!("funded"), id));
+    assert_eq!(fund.len(), 1);
+    let got = <(Address, i128)>::try_from_val(&h.env, &fund[0]).expect("funded decodes");
+    assert_eq!(got, (h.sender.clone(), 5_000_i128));
+    // Funding is not a second creation: the events seen so far still hold the
+    // single created / EscrowCreated pair from initialize_timelock.
+    assert_eq!(
+        data_of(&h, (symbol_short!("escrow"), symbol_short!("created"), id)).len(),
+        1
+    );
+    assert_eq!(
+        data_of(&h, (Symbol::new(&h.env, "EscrowCreated"),)).len(),
+        1
     );
 }

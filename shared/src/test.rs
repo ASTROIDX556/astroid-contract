@@ -1799,6 +1799,29 @@ fn error_codes_round_trip_through_the_host_error() {
     }
 }
 
+/// Issue #623: `BudgetExceeded` (40) and `PolicyDenied` (20) are the two
+/// deterministic error codes AI agents and off-chain clients rely on to tell
+/// a budget overrun apart from a policy rule rejection. Both already round
+/// trip through [`error_codes_round_trip_through_the_host_error`] via
+/// `Error::ALL`; this test additionally pins their exact numeric values,
+/// wire names and conversion to [`soroban_sdk::Error`] so a future reorder of
+/// the enum — which would silently break every deployed off-chain decoder —
+/// fails here first.
+#[test]
+fn budget_exceeded_and_policy_denied_are_stable_and_convert_to_host_error() {
+    assert_eq!(Error::BudgetExceeded.code(), 40);
+    assert_eq!(Error::BudgetExceeded.wire_name(), "BUDGET_EXCEEDED");
+    let host = soroban_sdk::Error::from(Error::BudgetExceeded);
+    assert_eq!(host.get_code(), 40);
+    assert_eq!(Error::try_from(host), Ok(Error::BudgetExceeded));
+
+    assert_eq!(Error::PolicyDenied.code(), 20);
+    assert_eq!(Error::PolicyDenied.wire_name(), "POLICY_DENIED");
+    let host = soroban_sdk::Error::from(Error::PolicyDenied);
+    assert_eq!(host.get_code(), 20);
+    assert_eq!(Error::try_from(host), Ok(Error::PolicyDenied));
+}
+
 #[test]
 fn unknown_error_codes_are_never_decoded() {
     // A code outside the table (e.g. emitted by a future contract version an
