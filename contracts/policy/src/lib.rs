@@ -314,6 +314,15 @@ fn validate_rule_tree(tree: &RuleTree) -> Result<(), Error> {
         if bad_children {
             return Err(Error::InvalidInput);
         }
+        // Issue #774: a negative amount threshold on `MaxAmount`/`MinAmount`
+        // is never satisfiable (every evaluated amount is strictly positive,
+        // see `require_positive_amount`), so the leaf would always deny —
+        // silently bricking any rule it is composed into. Reject it at
+        // registration instead of letting a typo'd sign write a rule that
+        // can never pass.
+        if matches!(node.op, RuleOp::MaxAmount | RuleOp::MinAmount) && node.value_i128 < 0 {
+            return Err(Error::InvalidInput);
+        }
     }
     Ok(())
 }
@@ -3009,14 +3018,27 @@ impl PolicyContract {
     }
 
     /// Map a granular decision onto the error `check_transfer` has always
-    /// reported, publishing the violation event exactly once.
+    /// reported, publishing the violation event exactly once. On a passing
+    /// decision, publishes `PolicyApproved` (Issue #774) so an indexer can
+    /// observe every evaluated transaction, allowed or denied, instead of
+    /// only ever seeing its refusals.
     fn enforce_decision(
         env: &Env,
         policy_id: &String,
+        payload: &TransactionPayload,
         decision: &PolicyDecision,
     ) -> Result<(), Error> {
         match decision.reason() {
-            None => Ok(()),
+            None => {
+                events::policy_approved(
+                    env,
+                    policy_id,
+                    &payload.asset,
+                    &payload.recipient,
+                    payload.amount,
+                );
+                Ok(())
+            }
             Some(reason) => {
                 Self::report_denial(env, policy_id, reason);
                 Err(reason.to_error())
@@ -3203,7 +3225,7 @@ impl PolicyInterface for PolicyContract {
             amount,
         };
         let decision = Self::evaluate_policy_decision(&env, &policy_id, &payload)?;
-        Self::enforce_decision(&env, &policy_id, &decision)
+        Self::enforce_decision(&env, &policy_id, &payload, &decision)
     }
 }
 
