@@ -810,6 +810,14 @@ impl WalletContract {
         // token contract, so registration is implicit and needs no separate
         // admin step (Issue #496).
         storage::mark_asset_supported(&env, wallet_id, &asset);
+        events::emit_wallet_transfer(
+            &env,
+            wallet_id,
+            &from,
+            &env.current_contract_address(),
+            &asset,
+            amount,
+        );
         events::publish(
             &env,
             events::ContractEvent::WalletFunded {

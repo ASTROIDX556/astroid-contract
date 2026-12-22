@@ -82,24 +82,26 @@ pub struct TreasuryAllocationEvent {
     pub timestamp: u64,
 }
 
+/// Publishes a wallet value movement as the canonical
+/// [`ContractEvent::TransferExecuted`], so an indexer dispatches on
+/// `topic[0]` alone and the wallet publishes no ad-hoc `("wallet", ...)`
+/// topics. `_wallet_id` is kept so call sites stay explicit about which wallet
+/// the movement belongs to.
 pub fn emit_wallet_transfer(
     env: &Env,
-    wallet_id: u64,
+    _wallet_id: u64,
     from: &Address,
     to: &Address,
     asset: &Address,
     amount: i128,
 ) {
-    let timestamp = env.ledger().timestamp();
-    env.events().publish(
-        (topic::WALLET, symbol_short!("transfer"), wallet_id),
-        WalletTransferEvent {
-            wallet_id,
+    publish(
+        env,
+        ContractEvent::TransferExecuted {
             from: from.clone(),
             to: to.clone(),
             asset: asset.clone(),
             amount,
-            timestamp,
         },
     );
 }
