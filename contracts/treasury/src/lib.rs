@@ -1527,12 +1527,10 @@ impl TreasuryContract {
         }
 
         // Debit the internal ledger, then move real tokens out of custody.
-        if holding.total_in < amount {
-            Self::unlock(env);
-            return Err(Error::InsufficientFunds);
-        }
-        // Issue #502 — category reserves are not spendable by a withdrawal.
-        if let Err(e) = Self::require_unreserved(env, asset, holding.total_in, amount) {
+        // Issue #622 — one consolidated capacity gate (balance plus Issue
+        // #502 reserved-value check) instead of two separately maintained
+        // inline checks.
+        if let Err(e) = Self::require_disbursement_capacity(env, asset, &holding, amount) {
             Self::unlock(env);
             return Err(e);
         }
@@ -1696,11 +1694,9 @@ impl TreasuryContract {
         // `execute_withdrawal` long after it was requested, and custody can
         // hold unbooked tokens (sent directly, never deposited) that would
         // otherwise let the payout drive `total_in` negative.
-        if holding.total_in < total {
-            return Err(Error::InsufficientFunds);
-        }
-        // Issue #502 — category reserves are not spendable by a batch payout.
-        Self::require_unreserved(env, asset, holding.total_in, total)?;
+        // Issue #622 — same consolidated capacity gate as `settle_withdrawal`:
+        // balance plus Issue #502 reserved-value check in one call.
+        Self::require_disbursement_capacity(env, asset, &holding, total)?;
         holding.total_in = safe_sub(holding.total_in, total)?;
         holding.total_out = safe_add(holding.total_out, total)?;
         Self::store_holding(env, asset, &holding);
@@ -2843,6 +2839,32 @@ impl TreasuryContract {
             return Err(Error::InsufficientFunds);
         }
         Ok(())
+    }
+
+    /// Issue #622 — the single disbursement-capacity gate shared by
+    /// [`Self::settle_withdrawal`] and [`Self::settle_batch`].
+    ///
+    /// Both outflow paths need the same two facts before they may debit a
+    /// `Holding` already sitting in memory: is there enough unreserved
+    /// balance, full stop. Before this helper existed each call site re-wrote
+    /// the identical pair of checks — the plain balance comparison against
+    /// `holding.total_in` (already loaded, no extra storage access) and the
+    /// single [`Self::reserved_of`] lookup inside [`Self::require_unreserved`]
+    /// — so a change to the ordering or the error reported by one path could
+    /// silently drift from the other. Consolidating them here means every
+    /// disbursement entrypoint reads [`DataKey::Reserved`] at most once per
+    /// call and reports [`Error::InsufficientFunds`] through one code path,
+    /// not two independently maintained copies.
+    fn require_disbursement_capacity(
+        env: &Env,
+        asset: &Address,
+        holding: &Holding,
+        amount: i128,
+    ) -> Result<(), Error> {
+        if holding.total_in < amount {
+            return Err(Error::InsufficientFunds);
+        }
+        Self::require_unreserved(env, asset, holding.total_in, amount)
     }
 
     /// Issue #502 — zero every category reservation of `asset` (used by the
