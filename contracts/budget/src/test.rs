@@ -4045,6 +4045,53 @@ fn named_budget_error_codes_are_wire_stable() {
     );
 }
 
+/// Issue #776: the new named constants are wire-identical to the codes
+/// the window guards already published, in both error tables.
+#[test]
+fn budget_window_error_aliases_match_existing_codes() {
+    assert_eq!(Error::BudgetWindowExpired, Error::BudgetExpired);
+    assert_eq!(Error::BudgetWindowExpired.code(), 44);
+    assert_eq!(Error::BudgetWindowNotStarted, Error::BudgetNotActive);
+    assert_eq!(Error::BudgetWindowNotStarted.code(), 45);
+
+    assert_eq!(BudgetError::BudgetWindowExpired, BudgetError::BudgetExpired);
+    assert_eq!(BudgetError::BudgetWindowExpired.code(), 44);
+    assert_eq!(
+        BudgetError::BudgetWindowNotStarted,
+        BudgetError::BudgetNotActive
+    );
+    assert_eq!(BudgetError::BudgetWindowNotStarted.code(), 45);
+}
+
+/// Issue #776: a spend attempted before the scheduled start returns
+/// [`BudgetError::BudgetWindowNotStarted`] on the wire, and a spend attempted
+/// after expiry returns [`BudgetError::BudgetWindowExpired`] — both exact
+/// codes, not just "some error".
+#[test]
+fn spend_outside_the_active_window_reports_the_deterministic_window_codes() {
+    let h = setup();
+    let bid = id(&h.env, "windowed");
+    h.client.allocate_scheduled(
+        &h.owner,
+        &bid,
+        &1_000,
+        &Period::None,
+        &false,
+        &2_000,
+        &3_000,
+    );
+
+    h.env.ledger().set_timestamp(1_999);
+    let res = h.client.try_consume(&h.owner, &bid, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BudgetWindowNotStarted)));
+    assert_eq!(BudgetError::BudgetWindowNotStarted.code(), 45);
+
+    h.env.ledger().set_timestamp(3_000);
+    let res = h.client.try_consume(&h.owner, &bid, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BudgetWindowExpired)));
+    assert_eq!(BudgetError::BudgetWindowExpired.code(), 44);
+}
+
 #[test]
 fn overspend_on_a_recurring_window_reports_the_daily_limit_code() {
     let h = setup();
