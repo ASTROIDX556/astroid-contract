@@ -2005,18 +2005,24 @@ impl BudgetContract {
         events::asset_budget_reset(env, budget_id, token, limit);
     }
 
-    /// Guard that rejects an expired budget.
+    /// Guard that rejects an expired budget. Reports
+    /// [`Error::BudgetWindowExpired`] (Issue #776), the deterministic name for
+    /// a spend attempted after `expires_at` has passed; wire-identical to
+    /// [`Error::BudgetExpired`] (44).
     fn require_not_expired(env: &Env, budget: &Budget) -> Result<(), Error> {
         let now = env.ledger().timestamp();
         if budget.expires_at != 0 && now >= budget.expires_at {
-            return Err(Error::BudgetExpired);
+            return Err(Error::BudgetWindowExpired);
         }
         Ok(())
     }
     /// Reject use of a scheduled budget before its inclusive start timestamp.
+    /// Reports [`BudgetError::BudgetWindowNotStarted`] (Issue #776), the
+    /// deterministic name for a spend attempted before `window_start`;
+    /// wire-identical to [`BudgetError::BudgetNotActive`] (45).
     fn require_started(env: &Env, budget: &Budget) -> Result<(), BudgetError> {
         if env.ledger().timestamp() < budget.window_start {
-            return Err(BudgetError::BudgetNotActive);
+            return Err(BudgetError::BudgetWindowNotStarted);
         }
         Ok(())
     }

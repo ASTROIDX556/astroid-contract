@@ -845,6 +845,22 @@ impl Error {
     /// alias of [`Error::PolicyExpired`] (25); no code changed.
     #[allow(non_upper_case_globals)]
     pub const EXPIRED_POLICY: Error = Error::PolicyExpired;
+
+    /// BUDGET_WINDOW_EXPIRED (Issue #776): the budget contract's deterministic
+    /// name for a spend attempted after the active time window has closed
+    /// (`now >= expires_at`). A named alias of [`Error::BudgetExpired`] (44),
+    /// so the wire code every existing consumer decodes is unchanged — the
+    /// shared error table sits at Soroban's 50-case spec limit, so no new
+    /// discriminant is minted for a case the table already covers exactly.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetWindowExpired: Error = Error::BudgetExpired;
+
+    /// BUDGET_WINDOW_NOT_STARTED (Issue #776): the budget contract's
+    /// deterministic name for a spend attempted before the scheduled window
+    /// has begun (`now < start_at`). A named alias of [`Error::BudgetNotActive`]
+    /// (45); the "not yet begun" counterpart to [`Error::BudgetWindowExpired`].
+    #[allow(non_upper_case_globals)]
+    pub const BudgetWindowNotStarted: Error = Error::BudgetNotActive;
 }
 
 /// Budget spend errors, kept separate from the protocol-wide error enum so
@@ -1067,6 +1083,18 @@ impl BudgetError {
     /// BUDGET_EXCEEDED (Issue #455): named constant for [`BudgetError::BudgetLimitExceeded`].
     #[allow(non_upper_case_globals)]
     pub const BUDGET_EXCEEDED: BudgetError = BudgetError::BudgetLimitExceeded;
+
+    /// BUDGET_WINDOW_EXPIRED (Issue #776): named alias of
+    /// [`BudgetError::BudgetExpired`] (code 44) for the budget spend table,
+    /// matching [`Error::BudgetWindowExpired`] on the same wire code.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetWindowExpired: BudgetError = BudgetError::BudgetExpired;
+
+    /// BUDGET_WINDOW_NOT_STARTED (Issue #776): named alias of
+    /// [`BudgetError::BudgetNotActive`] (code 45) for the budget spend table,
+    /// matching [`Error::BudgetWindowNotStarted`] on the same wire code.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetWindowNotStarted: BudgetError = BudgetError::BudgetNotActive;
 
     /// INVALID_PERIOD (Issue #455): named constant for an invalid or non-recurring period.
     #[allow(non_upper_case_globals)]

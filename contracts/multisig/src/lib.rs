@@ -171,6 +171,10 @@ impl MultiSigContract {
         signer: Address,
         weight: u32,
     ) -> Result<(), Error> {
+        // Issue #725: adding a signer changes the member set the quorum is
+        // computed over, so it is governance state like every other mutating
+        // entrypoint here — refused while the emergency lock holds.
+        Self::require_not_locked(&env)?;
         Self::require_signer(&env, &caller)?;
         if weight == 0 {
             return Err(Error::InvalidSignerWeight);
@@ -209,6 +213,8 @@ impl MultiSigContract {
     /// Remove a signer. Signer-gated. Refuses to drop below the threshold or to
     /// empty the set, so the multisig can never become unusable.
     pub fn remove_signer(env: Env, caller: Address, signer: Address) -> Result<(), Error> {
+        // Issue #725: same governance-state rationale as `add_signer`.
+        Self::require_not_locked(&env)?;
         Self::require_signer(&env, &caller)?;
         let mut signers = Self::signers(&env)?;
         let threshold = Self::threshold(&env)?;
@@ -235,6 +241,8 @@ impl MultiSigContract {
     /// `[MIN_THRESHOLD, signers.len()]`. The change is stored but not applied
     /// until [`finalize_threshold`] is called after the grace period.
     pub fn set_threshold(env: Env, caller: Address, threshold: u32) -> Result<(), Error> {
+        // Issue #725: proposing a new quorum threshold is governance state too.
+        Self::require_not_locked(&env)?;
         Self::require_signer(&env, &caller)?;
         let signers = Self::signers(&env)?;
         Self::validate_threshold(threshold, Self::total_weight(&signers)?)?;
@@ -265,6 +273,9 @@ impl MultiSigContract {
     /// at least [`THRESHOLD_CHANGE_DELAY_LEDGERS`] ledgers have passed since
     /// the change was submitted via [`set_threshold`].
     pub fn finalize_threshold(env: Env, caller: Address) -> Result<(), Error> {
+        // Issue #725: finalization applies the pending threshold, so it is
+        // the mutation the lock must actually stop, not just its proposal.
+        Self::require_not_locked(&env)?;
         Self::require_signer(&env, &caller)?;
 
         let pending: PendingThresholdChange = env
