@@ -2619,6 +2619,67 @@ pub fn proposal_pruned_range(env: &Env, count: u32) {
     emit(env, topic::PROPOSAL, symbol_short!("pruned_r"), count);
 }
 
+/// Topic action symbol of [`budget_spend_authorized`] (Issue #608).
+pub const BUDGET_SPEND_AUTHORIZED: Symbol = symbol_short!("spendok");
+
+/// Typed payload of [`budget_spend_authorized`] (Issue #608).
+///
+/// Published once an AI agent's spend has passed every governance check
+/// (policy gate, velocity/rate limits, and the budget's own allowance) and the
+/// wallet or budget contract is about to initiate it. The payload is kept
+/// compact and holds only identifiers and amounts — never signatures, policy
+/// internals or other sensitive configuration — so it stays cheap to emit and
+/// safe to index.
+///
+/// * `budget_id` — the budget the spend was authorized against (also carried
+///   as the third topic, so a subscriber can filter one budget without
+///   decoding the payload);
+/// * `agent` — the account the authorization was granted to;
+/// * `asset` — the asset being spent;
+/// * `amount` — the authorized spend amount;
+/// * `remaining` — the budget's headroom for `asset` immediately afterwards;
+/// * `authorized_at` — the ledger timestamp the authorization was recorded at.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetSpendAuthorized {
+    pub budget_id: String,
+    pub agent: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub remaining: i128,
+    pub authorized_at: u64,
+}
+
+/// `BudgetSpendAuthorized` — topic `("budget", "spendok", budget_id)` (Issue #608).
+///
+/// Published on the passing path only: a spend that fails governance never
+/// reaches this call, and a failing invocation's events are discarded by the
+/// host regardless, so this event is the durable record that an agent's spend
+/// cleared every budget-authorization gate.
+pub fn budget_spend_authorized(
+    env: &Env,
+    budget_id: &String,
+    agent: &Address,
+    asset: &Address,
+    amount: i128,
+    remaining: i128,
+) {
+    emit_for(
+        env,
+        topic::BUDGET,
+        BUDGET_SPEND_AUTHORIZED,
+        budget_id.clone(),
+        BudgetSpendAuthorized {
+            budget_id: budget_id.clone(),
+            agent: agent.clone(),
+            asset: asset.clone(),
+            amount,
+            remaining,
+            authorized_at: env.ledger().timestamp(),
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2645,6 +2706,11 @@ mod tests {
         pub fn proposal(env: Env, voter: Address) {
             proposal_cast(&env, 3, &voter, 40);
             proposal_weight_threshold_crossed(&env, 3, &voter, 40);
+        }
+
+        pub fn budget_spend(env: Env, agent: Address, asset: Address) {
+            let id = String::from_str(&env, "ops");
+            budget_spend_authorized(&env, &id, &agent, &asset, 150, 850);
         }
     }
 
@@ -2733,5 +2799,37 @@ mod tests {
         let got: (u64, Address, u32) = TryFromVal::try_from_val(&env, &data).unwrap();
         assert_eq!(got, (3, voter, 40));
         assert_eq!(count_topic(&env, symbol_short!("weightok")), 1);
+    }
+
+    #[test]
+    fn budget_spend_authorized_emits_standard_topic_and_payload() {
+        let env = Env::default();
+        let agent = Address::generate(&env);
+        let asset = Address::generate(&env);
+        EmitterClient::new(&env, &env.register_contract(None, Emitter))
+            .budget_spend(&agent, &asset);
+
+        let cat: Val = topic::BUDGET.into_val(&env);
+        let act: Val = BUDGET_SPEND_AUTHORIZED.into_val(&env);
+        let data = env
+            .events()
+            .all()
+            .iter()
+            .find(|(_, topics, _)| {
+                topics.len() == 3 && topics.contains(cat) && topics.contains(act)
+            })
+            .map(|(_, _, data)| data)
+            .expect("budget spend authorized event not found");
+        let got: BudgetSpendAuthorized = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(got.budget_id, String::from_str(&env, "ops"));
+        assert_eq!(got.agent, agent);
+        assert_eq!(got.asset, asset);
+        assert_eq!(got.amount, 150);
+        assert_eq!(got.remaining, 850);
+        assert_eq!(got.authorized_at, env.ledger().timestamp());
+
+        // Exactly one BudgetSpendAuthorized event, filed under the budget
+        // domain's standard action symbol, not a bespoke topic.
+        assert_eq!(count_topic(&env, BUDGET_SPEND_AUTHORIZED), 1);
     }
 }
