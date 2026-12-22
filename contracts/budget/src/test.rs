@@ -5794,6 +5794,27 @@ fn budget_overdraft_returns_deterministic_error() {
 }
 
 #[test]
+fn budget_overdraft_attempt_rejected_at_limit_boundary() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &500,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let over = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &501);
+    assert!(over.is_err());
+    // Exact remaining balance succeeds.
+    assert!(h
+        .client
+        .try_consume(&h.owner, &id(&h.env, "eng"), &500)
+        .is_ok());
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 0);
+}
+
+#[test]
 fn period_rollover_helpers_resolve_durations_and_reject_malformed_custom_682() {
     assert_eq!(
         BudgetContract::resolve_period_duration(Period::None, 0),

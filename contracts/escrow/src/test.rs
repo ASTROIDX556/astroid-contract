@@ -4588,6 +4588,25 @@ fn milestone_release_emits_standard_settlement_event() {
     assert!(settlement_events(&h, ESCROW_FUNDS_REFUNDED, id).is_empty());
 }
 
+#[test]
+fn escrow_expiry_boundary_blocks_release_and_allows_refund_event() {
+    use astroid_shared::events::ESCROW_FUNDS_REFUNDED;
+    let h = setup(5_000, 0);
+    let id = create(&h, &one_asset(&h, 5_000), START + 100, 0);
+
+    // Exactly at the deadline, release is refused with EscrowExpired.
+    h.env.ledger().with_mut(|l| l.timestamp = START + 100);
+    assert_eq!(
+        h.client.try_release(&h.arbiter, &id, &5_000),
+        Err(Ok(Error::EscrowExpired))
+    );
+
+    // Post-deadline refund succeeds and emits ESCROW_FUNDS_REFUNDED.
+    h.client.refund(&h.sender, &id);
+    assert_eq!(h.client.get(&id).state, EscrowState::Refunded);
+    assert!(!settlement_events(&h, ESCROW_FUNDS_REFUNDED, id).is_empty());
+}
+
 /// Permissionless expiry cleanup for milestone escrows (Issue #606): unlike
 /// every other escrow shape, a milestone escrow had no permissionless path to
 /// reclaim its ledger footprint if the sender/arbiter never called

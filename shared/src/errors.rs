@@ -1322,6 +1322,7 @@ pub type ContractError = Error;
 pub type AstroidError = Error;
 
 pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
+pub const BUDGET_OVERDRAFT: Error = Error::BudgetLimitExceeded;
 pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
 pub const BUDGET_PERIOD_INVALID: Error = Error::InvalidTimeWindow;
 pub const PERIOD_NOT_ELAPSED: Error = Error::TimelockNotExpired;
