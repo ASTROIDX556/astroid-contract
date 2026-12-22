@@ -122,16 +122,6 @@ pub fn emit_treasury_allocation(
             timestamp,
         },
     );
-    publish(
-        env,
-        ContractEvent::TreasuryDeposited {
-            org: org.clone(),
-            from: recipient.clone(),
-            asset: asset.clone(),
-            amount,
-            balance: amount,
-        },
-    );
 }
 /// Canonical topic categories (Issue #493).
 ///
