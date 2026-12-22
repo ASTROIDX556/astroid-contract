@@ -138,8 +138,8 @@ use astroid_shared::constants::{
 use astroid_shared::errors::{BudgetError, Error};
 use astroid_shared::events::{BudgetUtilizationWarning, ContractEvent};
 use astroid_shared::math::{
-    calculate_budget_rollover, checked_add_u64, checked_div_u64, checked_mul_u64, checked_sub_u64,
-    safe_add, safe_mul, safe_percentage, safe_sub,
+    calculate_budget_rollover, checked_add_spend, checked_add_u64, checked_div_u64,
+    checked_mul_u64, checked_sub_u64, safe_add, safe_mul, safe_percentage, safe_sub,
 };
 use astroid_shared::types::ResourceState;
 use astroid_shared::validation::{
@@ -1078,8 +1078,8 @@ impl BudgetContract {
         // *window* refusal; a one-shot (windowless) per-asset limit is an
         // absolute depletion of that allowance instead.
         let capacity = Self::asset_capacity(&asset_budget)?;
-        let new_spent =
-            safe_add(asset_budget.spent, amount).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
+        let new_spent = checked_add_spend(asset_budget.spent, amount)
+            .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         if new_spent > capacity {
             return Err(if asset_budget.window_seconds > 0 {
                 BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED
@@ -1166,7 +1166,7 @@ impl BudgetContract {
             // the bare limit refused spends `check_and_record_spend` accepts.
             // The refusal keeps that path's granular code: a windowed leg is
             // a window breach, a windowless leg an absolute depletion.
-            let new_spent = safe_add(asset_budget.spent, spend.amount)
+            let new_spent = checked_add_spend(asset_budget.spent, spend.amount)
                 .map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
             if new_spent > Self::asset_capacity(&asset_budget)? {
                 return Err(if asset_budget.window_seconds > 0 {
@@ -2255,7 +2255,8 @@ impl BudgetInterface for BudgetContract {
         } else {
             capacity
         };
-        let new_spent = safe_add(budget.spent, amount).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
+        let new_spent =
+            checked_add_spend(budget.spent, amount).map_err(|_| BudgetError::BUDGET_OVERFLOW)?;
         if new_spent > ceiling {
             // With deficit allowed and no prior deficit, the first overspend is
             // permitted — it becomes the carried-forward deficit.

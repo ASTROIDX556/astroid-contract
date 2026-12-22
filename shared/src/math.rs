@@ -157,6 +157,16 @@ pub fn safe_add(a: i128, b: i128) -> Result<i128, Error> {
     a.checked_add(b).or_overflow()
 }
 
+/// Safely add a proposed expenditure to current spent totals for budget tracking.
+/// Returns [`Error::InvalidAmount`] if either current spent or proposed spend is negative,
+/// and [`Error::Overflow`] on overflow.
+pub fn checked_add_spend(current_spent: i128, proposed_spend: i128) -> Result<i128, Error> {
+    if current_spent < 0 || proposed_spend < 0 {
+        return Err(Error::InvalidAmount);
+    }
+    current_spent.checked_add(proposed_spend).or_overflow()
+}
+
 /// Checked `i128` subtraction. Returns [`Error::Overflow`] on underflow.
 pub fn safe_sub(a: i128, b: i128) -> Result<i128, Error> {
     a.checked_sub(b).or_overflow()
@@ -840,6 +850,18 @@ mod tests {
         assert_eq!(safe_add(0, i128::MAX), Ok(i128::MAX));
         assert_eq!(safe_add(i128::MAX, 1), Err(Error::Overflow));
         assert_eq!(safe_add(i128::MIN, -1), Err(Error::Overflow));
+    }
+
+    #[test]
+    fn checked_add_spend_edge_cases() {
+        assert_eq!(checked_add_spend(100, 50), Ok(150));
+        assert_eq!(checked_add_spend(0, 0), Ok(0));
+        assert_eq!(checked_add_spend(100, 0), Ok(100));
+        assert_eq!(checked_add_spend(i128::MAX, 0), Ok(i128::MAX));
+        assert_eq!(checked_add_spend(i128::MAX, 1), Err(Error::Overflow));
+        assert_eq!(checked_add_spend(-10, 50), Err(Error::InvalidAmount));
+        assert_eq!(checked_add_spend(10, -5), Err(Error::InvalidAmount));
+        assert_eq!(checked_add_spend(-1, -1), Err(Error::InvalidAmount));
     }
 
     #[test]
