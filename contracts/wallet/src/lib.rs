@@ -851,6 +851,9 @@ impl WalletContract {
             Self::unlock(&env);
             return Err(e);
         }
+        // The original `transfer`/`executed` event stays for existing
+        // subscribers; the standardized event below is emitted alongside it.
+        events::transfer_executed(&env, &env.current_contract_address(), &to, &asset, amount);
         events::emit_wallet_transfer(
             &env,
             wallet_id,

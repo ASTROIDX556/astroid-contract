@@ -890,6 +890,26 @@ impl TreasuryContract {
         let balance = h.total_in;
         Self::store_asset_balance(&env, &asset, balance);
         Self::invalidate_cached_balance(&env, &asset);
+        // The original `deposited` events stay for existing subscribers; the
+        // standardized allocation event is emitted alongside them.
+        events::emit(
+            &env,
+            events::topic::TREASURY,
+            symbol_short!("deposited"),
+            (asset.clone(), received),
+        );
+        events::publish(
+            &env,
+            events::ContractEvent::TreasuryDeposited {
+                org: t.org.clone(),
+                from: from.clone(),
+                asset: asset.clone(),
+                // The value actually credited to the treasury, matching the
+                // tuple-topic event above — never the requested figure.
+                amount: received,
+                balance,
+            },
+        );
         events::emit_treasury_allocation(&env, &t.org, &from, &asset, received);
         Self::unlock(&env);
         Ok(())
