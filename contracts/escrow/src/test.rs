@@ -4766,3 +4766,153 @@ fn refund_entrypoint_validates_the_ledger_timestamp_before_and_after_expiry() {
     assert_eq!(h.client.get(&id).state, EscrowState::Refunded);
     assert_eq!(balances(&h), (5_000, 0, 0));
 }
+
+// ---------------------------------------------------------------------------
+// Issue #668: one creation / funding event schema on every path
+// ---------------------------------------------------------------------------
+
+/// Data of every event this contract published in the last invocation whose
+/// topics are exactly `topics`.
+fn data_of<T: IntoVal<Env, Vec<Val>>>(h: &Harness, topics: T) -> std::vec::Vec<Val> {
+    let want: Vec<Val> = topics.into_val(&h.env);
+    h.env
+        .events()
+        .all()
+        .iter()
+        .filter(|(contract, t, _)| *contract == h.client.address && *t == want)
+        .map(|(_, _, data)| data)
+        .collect()
+}
+
+/// Asserts the standardized creation events of the last call: one
+/// `("escrow", "created", id)` event carrying `(sender, recipient, assets,
+/// deadline)`, one typed `EscrowCreated`, and (when `funded` is `Some`) one
+/// `("escrow", "funded", id)` event carrying `(sender, amount)`.
+fn assert_creation_events(
+    h: &Harness,
+    id: u64,
+    assets: &Vec<AssetAmount>,
+    deadline: u64,
+    funded: Option<i128>,
+) {
+    use soroban_sdk::TryFromVal;
+    let created = data_of(h, (symbol_short!("escrow"), symbol_short!("created"), id));
+    assert_eq!(created.len(), 1, "exactly one created event");
+    let got = <(Address, Address, Vec<AssetAmount>, u64)>::try_from_val(&h.env, &created[0])
+        .expect("created payload decodes");
+    assert_eq!(
+        got,
+        (
+            h.sender.clone(),
+            h.recipient.clone(),
+            assets.clone(),
+            deadline
+        )
+    );
+
+    let typed = data_of(h, (Symbol::new(&h.env, "EscrowCreated"),));
+    assert_eq!(typed.len(), 1, "exactly one typed EscrowCreated event");
+    let got = <(u64, Address, Address, Vec<AssetAmount>, u64)>::try_from_val(&h.env, &typed[0])
+        .expect("typed payload decodes");
+    assert_eq!(
+        got,
+        (
+            id,
+            h.sender.clone(),
+            h.recipient.clone(),
+            assets.clone(),
+            deadline
+        )
+    );
+
+    let fund = data_of(h, (symbol_short!("escrow"), symbol_short!("funded"), id));
+    match funded {
+        Some(amount) => {
+            assert_eq!(fund.len(), 1, "exactly one funded event");
+            let got = <(Address, i128)>::try_from_val(&h.env, &fund[0]).expect("funded decodes");
+            assert_eq!(got, (h.sender.clone(), amount));
+        }
+        None => assert!(fund.is_empty(), "no funded event before funding"),
+    }
+}
+
+#[test]
+fn create_emits_standard_created_and_funded_events() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let id = create(&h, &assets, START + 86_400, 0);
+    assert_creation_events(&h, id, &assets, START + 86_400, Some(10_000));
+}
+
+#[test]
+fn create_timelock_emits_the_same_created_schema_as_create() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let unlock = START + 1_000;
+    let id = h.client.create_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &unlock,
+        &String::from_str(&h.env, "tl"),
+    );
+    assert_creation_events(&h, id, &assets, unlock, Some(10_000));
+}
+
+#[test]
+fn create_scheduled_emits_the_same_created_schema_as_create() {
+    let h = setup(10_000, 0);
+    let assets = one_asset(&h, 10_000);
+    let end = START + 1_000;
+    let schedule = ReleaseSchedule {
+        release_type: ReleaseType::Linear,
+        start_time: START,
+        cliff_time: START,
+        end_time: end,
+    };
+    let id = h.client.create_scheduled(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &schedule,
+        &end,
+        &String::from_str(&h.env, "sched"),
+    );
+    assert_creation_events(&h, id, &assets, end, Some(10_000));
+}
+
+#[test]
+fn initialize_then_fund_emits_created_once_and_funded_on_fund() {
+    use soroban_sdk::TryFromVal;
+    let h = setup(5_000, 0);
+    let assets = one_asset(&h, 5_000);
+    let unlock = START + 500;
+    let id = h.client.initialize_timelock(
+        &h.sender,
+        &h.recipient,
+        &h.arbiter,
+        &assets,
+        &unlock,
+        &0,
+        &String::from_str(&h.env, "unfunded"),
+    );
+    assert_creation_events(&h, id, &assets, unlock, None);
+
+    h.client.fund(&h.sender, &id);
+    let fund = data_of(&h, (symbol_short!("escrow"), symbol_short!("funded"), id));
+    assert_eq!(fund.len(), 1);
+    let got = <(Address, i128)>::try_from_val(&h.env, &fund[0]).expect("funded decodes");
+    assert_eq!(got, (h.sender.clone(), 5_000_i128));
+    // Funding is not a second creation: the events seen so far still hold the
+    // single created / EscrowCreated pair from initialize_timelock.
+    assert_eq!(
+        data_of(&h, (symbol_short!("escrow"), symbol_short!("created"), id)).len(),
+        1
+    );
+    assert_eq!(
+        data_of(&h, (Symbol::new(&h.env, "EscrowCreated"),)).len(),
+        1
+    );
+}
