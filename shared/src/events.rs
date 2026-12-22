@@ -58,6 +58,73 @@ pub fn escrow_funded(env: &Env, escrow_id: u64, sender: &Address, amount: i128) 
         (sender.clone(), amount),
     );
 }
+
+/// Standardized wallet transfer event payload (Issue #462 / #538).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalletTransferEvent {
+    pub wallet_id: u64,
+    pub from: Address,
+    pub to: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Standardized treasury allocation event payload (Issue #462 / #538).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryAllocationEvent {
+    pub org: String,
+    pub recipient: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Publishes a wallet value movement as the canonical
+/// [`ContractEvent::TransferExecuted`], so an indexer dispatches on
+/// `topic[0]` alone and the wallet publishes no ad-hoc `("wallet", ...)`
+/// topics. `_wallet_id` is kept so call sites stay explicit about which wallet
+/// the movement belongs to.
+pub fn emit_wallet_transfer(
+    env: &Env,
+    _wallet_id: u64,
+    from: &Address,
+    to: &Address,
+    asset: &Address,
+    amount: i128,
+) {
+    publish(
+        env,
+        ContractEvent::TransferExecuted {
+            from: from.clone(),
+            to: to.clone(),
+            asset: asset.clone(),
+            amount,
+        },
+    );
+}
+
+pub fn emit_treasury_allocation(
+    env: &Env,
+    org: &String,
+    recipient: &Address,
+    asset: &Address,
+    amount: i128,
+) {
+    let timestamp = env.ledger().timestamp();
+    env.events().publish(
+        (topic::TREASURY, symbol_short!("allocate"), org.clone()),
+        TreasuryAllocationEvent {
+            org: org.clone(),
+            recipient: recipient.clone(),
+            asset: asset.clone(),
+            amount,
+            timestamp,
+        },
+    );
+}
 /// Canonical topic categories (Issue #493).
 ///
 /// The first topic of every tuple-topic event is one of these symbols. They
@@ -499,6 +566,14 @@ pub enum ContractEvent {
     },
     /// A policy rejected a transfer.
     PolicyViolation { policy_id: String, reason: Symbol },
+    /// Spending velocity rate limit exceeded.
+    PolicyVelocityExceeded {
+        policy_id: String,
+        agent: Address,
+        amount: i128,
+        limit: i128,
+        window_seconds: u64,
+    },
     /// A policy allowed a transfer (Issue #774): the counterpart of
     /// `PolicyViolation` so an indexer can account for every evaluated
     /// transaction, approved or denied, without inferring an approval from
@@ -888,6 +963,18 @@ pub fn publish(env: &Env, event: ContractEvent) {
         ContractEvent::PolicyViolation { policy_id, reason } => {
             env.events()
                 .publish((Symbol::new(env, "PolicyViolation"),), (policy_id, reason));
+        }
+        ContractEvent::PolicyVelocityExceeded {
+            policy_id,
+            agent,
+            amount,
+            limit,
+            window_seconds,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyVelocityExceeded"),),
+                (policy_id, agent, amount, limit, window_seconds),
+            );
         }
         ContractEvent::PolicyApproved {
             policy_id,

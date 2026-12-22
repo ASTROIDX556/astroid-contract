@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Wallet Contract
 //!
 //! Programmable, stateful custody wallets for AI agents. The contract is the
@@ -809,6 +810,14 @@ impl WalletContract {
         // token contract, so registration is implicit and needs no separate
         // admin step (Issue #496).
         storage::mark_asset_supported(&env, wallet_id, &asset);
+        events::emit_wallet_transfer(
+            &env,
+            wallet_id,
+            &from,
+            &env.current_contract_address(),
+            &asset,
+            amount,
+        );
         events::publish(
             &env,
             events::ContractEvent::WalletFunded {
@@ -850,7 +859,17 @@ impl WalletContract {
             Self::unlock(&env);
             return Err(e);
         }
+        // The original `transfer`/`executed` event stays for existing
+        // subscribers; the standardized event below is emitted alongside it.
         events::transfer_executed(&env, &env.current_contract_address(), &to, &asset, amount);
+        events::emit_wallet_transfer(
+            &env,
+            wallet_id,
+            &env.current_contract_address(),
+            &to,
+            &asset,
+            amount,
+        );
         Self::unlock(&env);
         Ok(())
     }

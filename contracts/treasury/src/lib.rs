@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Treasury Contract
 //!
 //! Custodies organizational funds and enforces governance on every outbound
@@ -889,6 +890,8 @@ impl TreasuryContract {
         let balance = h.total_in;
         Self::store_asset_balance(&env, &asset, balance);
         Self::invalidate_cached_balance(&env, &asset);
+        // The original `deposited` events stay for existing subscribers; the
+        // standardized allocation event is emitted alongside them.
         events::emit(
             &env,
             events::topic::TREASURY,
@@ -907,6 +910,7 @@ impl TreasuryContract {
                 balance,
             },
         );
+        events::emit_treasury_allocation(&env, &t.org, &from, &asset, received);
         Self::unlock(&env);
         Ok(())
     }
