@@ -205,6 +205,36 @@ fn double_approval_rejected() {
     assert_eq!(res, Err(Ok(Error::AlreadySigned)));
 }
 
+// Issue #648: the multi-sig vote path reports explicit, named errors. The
+// names are aliases of existing codes (the Error enum is at Soroban's case
+// limit), so these assert both the name and the unchanged wire code.
+#[test]
+fn duplicate_vote_reports_named_error() {
+    let h = setup(3);
+    let id = create(&h, 2, 5_000);
+    h.client.approve(&h.approvers[0], &id);
+    let res = h.client.try_approve(&h.approvers[0], &id);
+    assert_eq!(res, Err(Ok(Error::DuplicateVote)));
+    assert_eq!(Error::DuplicateVote.code(), Error::AlreadySigned.code());
+}
+
+#[test]
+fn expired_proposal_reports_named_error() {
+    let h = setup(3);
+    let id = create(&h, 2, 5_000);
+    h.client.approve(&h.approvers[0], &id);
+    h.client.approve(&h.approvers[1], &id);
+    advance(&h, 6, 6_000);
+    assert_eq!(
+        h.client.try_execute(&h.proposer, &id),
+        Err(Ok(Error::ProposalExpiredError))
+    );
+    assert_eq!(
+        Error::ProposalExpiredError.code(),
+        Error::ProposalExpired.code()
+    );
+}
+
 #[test]
 fn weighted_multisig_threshold_accepts_exact_and_excess_weight() {
     let exact = setup_with_weights(&[3, 2, 1], 5, 0);

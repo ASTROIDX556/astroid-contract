@@ -5679,6 +5679,64 @@ fn zero_expiry_policy_never_expires() {
     p.check_transaction_pipeline(&pid, &asset, &recipient, &100);
 }
 
+#[test]
+fn policy_override_updates_emit_standardized_policy_events() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    p.set_allowance(&owner, &pid, &asset, &250, &0);
+    p.set_enabled(&owner, &pid, &false);
+
+    let has_policy_topic = env.events().all().iter().any(|(_, topics, _)| {
+        topics.len() >= 2
+            && Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                == Some(soroban_sdk::symbol_short!("policy"))
+    });
+    assert!(
+        has_policy_topic,
+        "policy override must emit standardized event"
+    );
+}
+
+#[test]
+fn policy_denial_emits_standardized_event_with_reason() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let owner = Address::generate(&env);
+    let asset = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let p = setup(&env, &owner);
+    let pid = String::from_str(&env, "max_txn");
+
+    p.set_allowance(&owner, &pid, &asset, &50, &0);
+    let decision = p.evaluate_policy(
+        &pid,
+        &TransactionPayload {
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount: 100,
+        },
+    );
+    assert!(decision.reason().is_some());
+    assert_eq!(
+        p.try_check_transfer(&pid, &asset, &recipient, &100),
+        Err(Ok(Error::AllowanceExceeded))
+    );
+
+    let has_policy_event = env.events().all().iter().any(|(_, topics, _)| {
+        !topics.is_empty()
+            && (Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                == Some(soroban_sdk::symbol_short!("policy"))
+                || Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok()
+                    == Some(Symbol::new(&env, "PolicyViolation")))
+    });
+    assert!(has_policy_event, "policy event must be emitted");
+}
+
 // ---------------------------------------------------------------------------
 // Enhanced Standard Event Emission Tests (Issue #661)
 // ---------------------------------------------------------------------------

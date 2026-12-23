@@ -5794,6 +5794,47 @@ fn budget_overdraft_returns_deterministic_error() {
 }
 
 #[test]
+fn budget_period_rollover_and_allocation_error_codes() {
+    let h = setup();
+    let bad_alloc = h.client.try_allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &0,
+        &Period::Weekly,
+        &false,
+        &0,
+    );
+    assert_eq!(bad_alloc, Err(Ok(Error::InvalidAmount)));
+
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+    h.client.consume(&h.owner, &bid, &400);
+    h.env.ledger().set_timestamp(1_000 + DAY);
+    assert_eq!(h.client.remaining(&bid), 1_000);
+}
+
+#[test]
+fn budget_overdraft_attempt_rejected_at_limit_boundary() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &500,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let over = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &501);
+    assert!(over.is_err());
+    // Exact remaining balance succeeds.
+    assert!(h
+        .client
+        .try_consume(&h.owner, &id(&h.env, "eng"), &500)
+        .is_ok());
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 0);
+}
+
+#[test]
 fn period_rollover_helpers_resolve_durations_and_reject_malformed_custom_682() {
     assert_eq!(
         BudgetContract::resolve_period_duration(Period::None, 0),
@@ -6109,4 +6150,73 @@ fn issue_644_named_rollover_and_reset_errors_are_what_the_budget_returns() {
         Err(Ok(Error::BudgetResetBoundsExceeded))
     );
     assert_eq!(Error::BudgetResetBoundsExceeded.code(), 44);
+}
+
+// --- Issue #647: deterministic consumption-limit boundaries ---
+
+#[test]
+fn per_asset_exact_limit_then_zero_remaining_refuses_any_spend_647() {
+    let h = setup();
+    allocate(&h, "eng", 10_000, Period::None, false);
+    let token = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &id(&h.env, "eng"), &token, &100, &3_600);
+
+    // Hitting the limit exactly is allowed and leaves nothing remaining.
+    h.client
+        .check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &100);
+    assert_eq!(h.client.asset_remaining(&id(&h.env, "eng"), &token), 0);
+
+    // With zero remaining, even the smallest spend is refused, and the refusal
+    // leaves the recorded spend untouched.
+    let res = h
+        .client
+        .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
+    let b = h.client.get_asset_budget(&id(&h.env, "eng"), &token);
+    assert_eq!(b.spent, 100);
+}
+
+#[test]
+fn per_asset_window_rolls_over_exactly_at_the_boundary_647() {
+    let h = setup();
+    allocate(&h, "eng", 10_000, Period::None, false);
+    let token = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &id(&h.env, "eng"), &token, &100, &3_600);
+    h.client
+        .check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &100);
+
+    // One second before the window ends the allowance is still exhausted.
+    h.env.ledger().set_timestamp(1_000 + 3_599);
+    assert_eq!(h.client.asset_remaining(&id(&h.env, "eng"), &token), 0);
+    let res = h
+        .client
+        .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_DAILY_LIMIT_EXCEEDED)));
+
+    // At the boundary the allowance is whole again.
+    h.env.ledger().set_timestamp(1_000 + 3_600);
+    assert_eq!(h.client.asset_remaining(&id(&h.env, "eng"), &token), 100);
+}
+
+#[test]
+fn per_asset_one_over_the_limit_is_refused_without_state_change_647() {
+    let h = setup();
+    allocate(&h, "eng", 10_000, Period::None, false);
+    let token = Address::generate(&h.env);
+    h.client
+        .set_budget_limit(&h.owner, &id(&h.env, "eng"), &token, &100, &0);
+    h.client
+        .check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &99);
+
+    // A one-shot allowance is an absolute depletion: one unit over is refused.
+    let res = h
+        .client
+        .try_check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &2);
+    assert_eq!(res, Err(Ok(BudgetError::BUDGET_TOTAL_EXCEEDED)));
+    assert_eq!(h.client.asset_remaining(&id(&h.env, "eng"), &token), 1);
+    h.client
+        .check_and_record_spend(&h.owner, &id(&h.env, "eng"), &token, &1);
+    assert_eq!(h.client.asset_remaining(&id(&h.env, "eng"), &token), 0);
 }

@@ -21,6 +21,8 @@ pub mod e2e_agent_spending;
 #[cfg(test)]
 pub mod error_codes;
 #[cfg(test)]
+pub mod error_propagation;
+#[cfg(test)]
 pub mod escrow_cleanup;
 #[cfg(test)]
 pub mod escrow_integration;

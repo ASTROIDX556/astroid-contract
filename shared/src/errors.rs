@@ -817,6 +817,18 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
 
+    /// DUPLICATE_VOTE (Issue #648): the multi-sig vote path's name for "this
+    /// approver already voted on this proposal". A named alias of
+    /// [`Error::AlreadySigned`], so the wire code is unchanged. The `Error`
+    /// enum is at Soroban's 50-case limit, so this adds a name, not a code.
+    #[allow(non_upper_case_globals)]
+    pub const DuplicateVote: Error = Error::AlreadySigned;
+
+    /// PROPOSAL_EXPIRED_ERROR (Issue #648): the multi-sig vote/execute path's
+    /// name for "the proposal's deadline has passed". A named alias of
+    /// [`Error::ProposalExpired`], so the wire code is unchanged.
+    #[allow(non_upper_case_globals)]
+    pub const ProposalExpiredError: Error = Error::ProposalExpired;
     /// ESCROW_NOT_READY (Issue #617): named constant for the beneficiary-facing
     /// "claim/refund attempted before the release clock matured" refusal. A
     /// named alias of [`Error::TimeLockActive`] (81) — the exact code `claim`
@@ -824,6 +836,19 @@ impl Error {
     /// every existing consumer decodes is unchanged.
     #[allow(non_upper_case_globals)]
     pub const ESCROW_NOT_READY: Error = Error::TimeLockActive;
+
+    /// ESCROW_ALREADY_CLAIMED (Issue #655): named constant for an attempt to
+    /// settle an escrow that already reached a terminal state (released,
+    /// claimed or refunded). A named alias of [`Error::EscrowAlreadySettled`]
+    /// (87), so the wire code every existing consumer decodes is unchanged.
+    #[allow(non_upper_case_globals)]
+    pub const ESCROW_ALREADY_CLAIMED: Error = Error::EscrowAlreadySettled;
+
+    /// INVALID_RELEASE_CONDITION (Issue #655): named constant for a release
+    /// condition whose participant set or approval threshold is invalid. A
+    /// named alias of [`Error::InvalidThreshold`] (64); no code changed.
+    #[allow(non_upper_case_globals)]
+    pub const INVALID_RELEASE_CONDITION: Error = Error::InvalidThreshold;
 
     /// QUORUM_NOT_MET (Issue #459): the multisig's name for a verified quorum
     /// tally below the configured weight threshold. The explicit code is
@@ -1323,6 +1348,9 @@ pub type ContractError = Error;
 pub type AstroidError = Error;
 
 pub const BUDGET_EXCEEDED: Error = Error::BudgetLimitExceeded;
+pub const BUDGET_ALLOCATION_EXCEEDED: Error = Error::BudgetLimitExceeded;
+pub const BUDGET_ALLOCATION_INVALID_AMOUNT: Error = Error::InvalidAmount;
+pub const BUDGET_OVERDRAFT: Error = Error::BudgetLimitExceeded;
 pub const INVALID_PERIOD: Error = Error::InvalidTimeWindow;
 pub const BUDGET_PERIOD_INVALID: Error = Error::InvalidTimeWindow;
 pub const PERIOD_NOT_ELAPSED: Error = Error::TimelockNotExpired;
@@ -1331,6 +1359,8 @@ pub const UNAUTHORIZED_PRINCIPAL: Error = Error::Unauthorized;
 pub const ESCROW_EXPIRED: Error = Error::EscrowExpired;
 pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
 pub const ESCROW_NOT_READY: Error = Error::TimeLockActive;
+pub const ESCROW_ALREADY_CLAIMED: Error = Error::EscrowAlreadySettled;
+pub const INVALID_RELEASE_CONDITION: Error = Error::InvalidThreshold;
 pub const MULTISIG_THRESHOLD_NOT_MET: Error = Error::ThresholdNotMet;
 pub const MULTISIG_DUPLICATE_SIGNER: Error = Error::AlreadySigned;
 pub const REGISTRY_ALREADY_INITIALIZED: Error = Error::AlreadyInitialized;

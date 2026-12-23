@@ -665,6 +665,9 @@ impl TreasuryContract {
             return Err(Error::InvalidInput);
         }
         list.push_back(asset.clone());
+        // The count is exactly the list length, so it is derived from the list
+        // already in memory instead of being read back from storage (Issue #660).
+        let count = list.len();
         Self::store_approved_list(&env, &list);
         env.storage().persistent().set(&key, &true);
         env.storage().persistent().extend_ttl(
@@ -672,7 +675,6 @@ impl TreasuryContract {
             PERSISTENT_LIFETIME_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
-        let count = safe_add(Self::approved_count(&env) as i128, 1)? as u32;
         Self::store_approved_count(&env, count);
         Self::emit_asset_change(&env, &t, &asset, symbol_short!("asset_add"));
         Ok(())
@@ -695,7 +697,7 @@ impl TreasuryContract {
             list.remove(i);
             Self::store_approved_list(&env, &list);
         }
-        let count = Self::approved_count(&env).saturating_sub(1);
+        let count = list.len();
         Self::store_approved_count(&env, count);
         Self::emit_asset_change(&env, &t, &asset, symbol_short!("asset_rm"));
         Ok(())
