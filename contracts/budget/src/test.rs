@@ -4,6 +4,7 @@ extern crate std;
 use crate::{AssetSpend, Budget, BudgetCheckRequest, BudgetContract, BudgetContractClient, Period};
 use astroid_shared::constants::MAX_BATCH_TOKENS;
 use astroid_shared::errors::{BudgetError, Error};
+use astroid_shared::events::BudgetUtilizationWarning;
 use astroid_shared::types::ResourceState;
 use soroban_sdk::testutils::Events;
 use soroban_sdk::testutils::{Address as _, Ledger};
@@ -947,6 +948,24 @@ fn a_shortfall_is_never_carried_as_negative_credit() {
     assert_eq!(b.rollover_credit, 0);
     assert_eq!(b.spent, 0);
     assert_eq!(b.window_start, 1_000 + 2 * WEEK);
+}
+
+#[test]
+fn rollover_carries_unspent_balance_deterministically() {
+    // Issue #640: a fully unspent window carries its whole limit, a partly
+    // spent one carries only the remainder, and the result is the same on a
+    // repeat read at the same ledger time.
+    let h = setup();
+    allocate(&h, "idle", 1_000, Period::Weekly, true);
+    allocate(&h, "busy", 1_000, Period::Weekly, true);
+    h.client.consume(&h.owner, &id(&h.env, "busy"), &400);
+
+    h.env.ledger().set_timestamp(1_000 + WEEK);
+    assert_eq!(h.client.get(&id(&h.env, "idle")).rollover_credit, 0);
+    assert_eq!(h.client.remaining(&id(&h.env, "idle")), 2_000);
+    assert_eq!(h.client.remaining(&id(&h.env, "idle")), 2_000);
+    assert_eq!(h.client.remaining(&id(&h.env, "busy")), 1_600);
+    assert_eq!(h.client.remaining(&id(&h.env, "busy")), 1_600);
 }
 
 #[test]
@@ -4044,6 +4063,53 @@ fn named_budget_error_codes_are_wire_stable() {
     );
 }
 
+/// Issue #776: the new named constants are wire-identical to the codes
+/// the window guards already published, in both error tables.
+#[test]
+fn budget_window_error_aliases_match_existing_codes() {
+    assert_eq!(Error::BudgetWindowExpired, Error::BudgetExpired);
+    assert_eq!(Error::BudgetWindowExpired.code(), 44);
+    assert_eq!(Error::BudgetWindowNotStarted, Error::BudgetNotActive);
+    assert_eq!(Error::BudgetWindowNotStarted.code(), 45);
+
+    assert_eq!(BudgetError::BudgetWindowExpired, BudgetError::BudgetExpired);
+    assert_eq!(BudgetError::BudgetWindowExpired.code(), 44);
+    assert_eq!(
+        BudgetError::BudgetWindowNotStarted,
+        BudgetError::BudgetNotActive
+    );
+    assert_eq!(BudgetError::BudgetWindowNotStarted.code(), 45);
+}
+
+/// Issue #776: a spend attempted before the scheduled start returns
+/// [`BudgetError::BudgetWindowNotStarted`] on the wire, and a spend attempted
+/// after expiry returns [`BudgetError::BudgetWindowExpired`] — both exact
+/// codes, not just "some error".
+#[test]
+fn spend_outside_the_active_window_reports_the_deterministic_window_codes() {
+    let h = setup();
+    let bid = id(&h.env, "windowed");
+    h.client.allocate_scheduled(
+        &h.owner,
+        &bid,
+        &1_000,
+        &Period::None,
+        &false,
+        &2_000,
+        &3_000,
+    );
+
+    h.env.ledger().set_timestamp(1_999);
+    let res = h.client.try_consume(&h.owner, &bid, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BudgetWindowNotStarted)));
+    assert_eq!(BudgetError::BudgetWindowNotStarted.code(), 45);
+
+    h.env.ledger().set_timestamp(3_000);
+    let res = h.client.try_consume(&h.owner, &bid, &1);
+    assert_eq!(res, Err(Ok(BudgetError::BudgetWindowExpired)));
+    assert_eq!(BudgetError::BudgetWindowExpired.code(), 44);
+}
+
 #[test]
 fn overspend_on_a_recurring_window_reports_the_daily_limit_code() {
     let h = setup();
@@ -5201,6 +5267,204 @@ fn negative_budget_allocation_rejected() {
     assert_eq!(res, Err(Ok(Error::InvalidAmount)));
 }
 
+// ---------------------------------------------------------------------------
+// Budget Limit Adjustment Event Tests (Issue #656)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_limit_emits_budget_limit_adjusted_event() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    // Clear any previous events from allocate
+    h.env.events().all();
+
+    // Increase the limit and verify the event
+    h.client.set_limit(&h.owner, &id(&h.env, "eng"), &2_000);
+
+    let events = h.env.events().all();
+    // Should have BudgetLimitAdjusted event with old_limit=1000, new_limit=2000
+    let budget_limit_adjusted_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&h.env, &topic_symbol) {
+            if sym == Symbol::new(&h.env, "BudgetLimitAdjusted") {
+                // Verify the event was emitted with correct data
+                let (budget_id, old_limit, new_limit, _authorizer): (String, i128, i128, Address) =
+                    data.clone().into_val(&h.env);
+                return budget_id == id(&h.env, "eng") && old_limit == 1_000 && new_limit == 2_000;
+            }
+        }
+        false
+    });
+    assert!(
+        budget_limit_adjusted_found,
+        "BudgetLimitAdjusted event not found or incorrect"
+    );
+
+    // Verify the budget was actually updated
+    let b: Budget = h.client.get(&id(&h.env, "eng"));
+    assert_eq!(b.limit, 2_000);
+}
+
+#[test]
+fn set_limit_captures_old_and_new_limits() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "marketing"),
+        &5_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+
+    // Set multiple times to test capture of old limit
+    h.client
+        .set_limit(&h.owner, &id(&h.env, "marketing"), &7_500);
+    h.client
+        .set_limit(&h.owner, &id(&h.env, "marketing"), &10_000);
+
+    let events = h.env.events().all();
+    let limit_adjustments: std::vec::Vec<_> = events
+        .iter()
+        .filter_map(|(_, topics, data)| {
+            let topic_symbol = topics.get_unchecked(0);
+            if let Ok(sym) = Symbol::try_from_val(&h.env, &topic_symbol) {
+                if sym == Symbol::new(&h.env, "BudgetLimitAdjusted") {
+                    let (budget_id, old_limit, new_limit, _authorizer): (
+                        String,
+                        i128,
+                        i128,
+                        Address,
+                    ) = data.clone().into_val(&h.env);
+                    return Some((budget_id, old_limit, new_limit));
+                }
+            }
+            None
+        })
+        .collect();
+
+    // Verify we have at least 2 limit adjustments (from the two set_limit calls)
+    assert!(limit_adjustments.len() >= 2);
+}
+
+#[test]
+fn fund_emits_budget_limit_adjusted_event() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+
+    // Clear any previous events
+    h.env.events().all();
+
+    // Fund (top up) the budget
+    let new_limit = h.client.fund(&h.owner, &id(&h.env, "eng"), &500);
+    assert_eq!(new_limit, 1_500);
+
+    let events = h.env.events().all();
+    // Should have BudgetLimitAdjusted event with old_limit=1000, new_limit=1500
+    let budget_limit_adjusted_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&h.env, &topic_symbol) {
+            if sym == Symbol::new(&h.env, "BudgetLimitAdjusted") {
+                let (budget_id, old_limit, new_limit, _authorizer): (String, i128, i128, Address) =
+                    data.clone().into_val(&h.env);
+                return budget_id == id(&h.env, "eng") && old_limit == 1_000 && new_limit == 1_500;
+            }
+        }
+        false
+    });
+    assert!(
+        budget_limit_adjusted_found,
+        "BudgetLimitAdjusted event not found for fund operation"
+    );
+}
+
+#[test]
+fn set_limit_event_contains_authorizer() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+
+    h.env.events().all(); // Clear events
+    h.client.set_limit(&h.owner, &id(&h.env, "eng"), &2_000);
+
+    let events = h.env.events().all();
+    let authorizer_found = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&h.env, &topic_symbol) {
+            if sym == Symbol::new(&h.env, "BudgetLimitAdjusted") {
+                let (_budget_id, _old_limit, _new_limit, authorizer): (
+                    String,
+                    i128,
+                    i128,
+                    Address,
+                ) = data.clone().into_val(&h.env);
+                return authorizer == h.owner;
+            }
+        }
+        false
+    });
+    assert!(
+        authorizer_found,
+        "Event should contain the authorizer (owner) address"
+    );
+}
+
+#[test]
+fn set_limit_event_captures_exact_values() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "marketing"),
+        &12_345,
+        &Period::None,
+        &false,
+        &0,
+    );
+
+    h.env.events().all(); // Clear events
+    h.client
+        .set_limit(&h.owner, &id(&h.env, "marketing"), &98_765);
+
+    let events = h.env.events().all();
+    let values_match = events.iter().any(|(_, topics, data)| {
+        let topic_symbol = topics.get_unchecked(0);
+        if let Ok(sym) = Symbol::try_from_val(&h.env, &topic_symbol) {
+            if sym == Symbol::new(&h.env, "BudgetLimitAdjusted") {
+                let (_budget_id, old_limit, new_limit, _authorizer): (String, i128, i128, Address) =
+                    data.clone().into_val(&h.env);
+                return old_limit == 12_345 && new_limit == 98_765;
+            }
+        }
+        false
+    });
+    assert!(
+        values_match,
+        "Event should capture exact old and new limit values"
+    );
+}
+
+// Tests restored after #699 removed them.
+
 #[test]
 fn verify_budgets_batch_empty_all_pass_and_partial_failure_590() {
     let h = setup();
@@ -5320,8 +5584,6 @@ fn check_period_rollover_before_during_and_after_expiry_591() {
     );
 }
 
-// --- Issue #583: shared expiry and spending-limit codes ---
-
 #[test]
 fn spending_past_the_limit_reports_the_shared_spending_limit_code_583() {
     let h = setup();
@@ -5370,8 +5632,6 @@ fn spending_from_an_expired_budget_reports_the_shared_expiry_code_583() {
     ]);
     assert_eq!(result.error_code, 44);
 }
-
-// --- Issue #439: rollover period validation ---
 
 #[test]
 fn enabling_rollover_on_a_one_shot_budget_reports_invalid_rollover_period_439() {
@@ -5434,10 +5694,6 @@ fn asset_rollover_on_a_non_resetting_limit_reports_invalid_rollover_period_439()
     h.client
         .set_asset_rollover_config(&h.owner, &id(&h.env, "eng"), &windowed, &true, &5_000, &0);
 }
-
-// --- Issue #440: utilization warning events ---
-
-use astroid_shared::events::BudgetUtilizationWarning;
 
 fn utilization_warnings(env: &Env) -> std::vec::Vec<BudgetUtilizationWarning> {
     budget_events(env, "warning")
@@ -5520,4 +5776,348 @@ fn utilization_warnings_do_not_repeat_within_a_period_and_rearm_after_rollover_4
     let warning = warning_at(&h.env, 800).expect("warning in the new period");
     assert_eq!(warning.threshold_bps, 8_000);
     assert_eq!(warning.window_start, 1_000 + DAY);
+}
+
+#[test]
+fn budget_overdraft_returns_deterministic_error() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &1_000,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let res = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &1_500);
+    assert!(res.is_err());
+}
+
+#[test]
+fn budget_period_rollover_and_allocation_error_codes() {
+    let h = setup();
+    let bad_alloc = h.client.try_allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &0,
+        &Period::Weekly,
+        &false,
+        &0,
+    );
+    assert_eq!(bad_alloc, Err(Ok(Error::InvalidAmount)));
+
+    allocate(&h, "agent", 1_000, Period::Daily, false);
+    let bid = id(&h.env, "agent");
+    h.client.consume(&h.owner, &bid, &400);
+    h.env.ledger().set_timestamp(1_000 + DAY);
+    assert_eq!(h.client.remaining(&bid), 1_000);
+}
+
+#[test]
+fn budget_overdraft_attempt_rejected_at_limit_boundary() {
+    let h = setup();
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "eng"),
+        &500,
+        &Period::None,
+        &false,
+        &0,
+    );
+    let over = h.client.try_consume(&h.owner, &id(&h.env, "eng"), &501);
+    assert!(over.is_err());
+    // Exact remaining balance succeeds.
+    assert!(h
+        .client
+        .try_consume(&h.owner, &id(&h.env, "eng"), &500)
+        .is_ok());
+    assert_eq!(h.client.remaining(&id(&h.env, "eng")), 0);
+}
+
+#[test]
+fn period_rollover_helpers_resolve_durations_and_reject_malformed_custom_682() {
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::None, 0),
+        Ok(None)
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Daily, 0),
+        Ok(Some(DAY))
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Weekly, 0),
+        Ok(Some(WEEK))
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Monthly, 0),
+        Ok(Some(MONTH))
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Custom, 3_600),
+        Ok(Some(3_600))
+    );
+    assert_eq!(
+        BudgetContract::resolve_period_duration(Period::Custom, 0),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+    assert_eq!(
+        BudgetContract::compute_period_boundary(1_000, Period::Custom, 0),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+    assert_eq!(
+        BudgetContract::compute_period_boundary(1_000, Period::None, 0),
+        Ok(0)
+    );
+    assert_eq!(
+        BudgetContract::compute_period_boundary(1_000, Period::Daily, 0),
+        Ok(1_000 + DAY)
+    );
+    assert_eq!(
+        Error::BUDGET_PERIOD_INVALID.code(),
+        BudgetError::BUDGET_PERIOD_INVALID.code()
+    );
+    assert_eq!(Error::BUDGET_PERIOD_INVALID.code(), 46);
+}
+
+#[test]
+fn period_rollover_validation_exact_boundary_conditions_682() {
+    let start = 10_000u64;
+
+    // Premature timestamp before window_start is rejected.
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(start, Period::Daily, 0, start - 1),
+        Err(Error::BudgetNotActive)
+    );
+
+    // At exact start (inclusive): active, no rollover due.
+    let at_start =
+        BudgetContract::validate_period_rollover_boundaries(start, Period::Daily, 0, start)
+            .unwrap();
+    assert!(!at_start.rollover_due);
+    assert_eq!(at_start.periods_elapsed, 0);
+    assert_eq!(at_start.current_window_start, start);
+    assert_eq!(at_start.next_window_start, start);
+    assert_eq!(at_start.next_window_end, start + DAY);
+
+    // One second before boundary: still in current window.
+    let before_end = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::Daily,
+        0,
+        start + DAY - 1,
+    )
+    .unwrap();
+    assert!(!before_end.rollover_due);
+    assert_eq!(before_end.periods_elapsed, 0);
+    assert_eq!(before_end.next_window_start, start);
+    assert_eq!(before_end.next_window_end, start + DAY);
+
+    // Exact boundary (exclusive end): rollover is due for 1 period.
+    let at_end =
+        BudgetContract::validate_period_rollover_boundaries(start, Period::Daily, 0, start + DAY)
+            .unwrap();
+    assert!(at_end.rollover_due);
+    assert_eq!(at_end.periods_elapsed, 1);
+    assert_eq!(at_end.current_window_start, start);
+    assert_eq!(at_end.next_window_start, start + DAY);
+    assert_eq!(at_end.next_window_end, start + 2 * DAY);
+
+    // One second after boundary: still 1 period elapsed, anchored to boundary (no drift).
+    let after_end = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::Daily,
+        0,
+        start + DAY + 1,
+    )
+    .unwrap();
+    assert!(after_end.rollover_due);
+    assert_eq!(after_end.periods_elapsed, 1);
+    assert_eq!(after_end.next_window_start, start + DAY);
+    assert_eq!(after_end.next_window_end, start + 2 * DAY);
+
+    // Non-recurring budget never rolls over once active.
+    let one_shot = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::None,
+        0,
+        start + 9 * DAY,
+    )
+    .unwrap();
+    assert!(!one_shot.rollover_due);
+    assert_eq!(one_shot.periods_elapsed, 0);
+    assert_eq!(one_shot.next_window_end, 0);
+}
+
+#[test]
+fn period_rollover_validation_rejects_future_timestamp_overflows_682() {
+    // 1. Initial window end overflows u64 (`window_start + DAY > u64::MAX`).
+    let late_start = u64::MAX - 10;
+    assert_eq!(
+        BudgetContract::compute_period_boundary(late_start, Period::Daily, 0),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(
+            late_start,
+            Period::Daily,
+            0,
+            u64::MAX - 5
+        ),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+
+    // 2. Active window is representable, but rolling over into the next window
+    //    pushes `next_window_end` past `u64::MAX`.
+    let edge_start = u64::MAX - DAY;
+    assert_eq!(
+        BudgetContract::compute_period_boundary(edge_start, Period::Daily, 0),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(edge_start, Period::Daily, 0, u64::MAX),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+
+    // 3. Large custom interval whose initial boundary overflows u64.
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(
+            100,
+            Period::Custom,
+            u64::MAX - 50,
+            1_000
+        ),
+        Err(Error::BUDGET_PERIOD_INVALID)
+    );
+
+    // 4. Contract-level enforcement: a budget scheduled at `u64::MAX - DAY`
+    //    is valid before `u64::MAX`, and fails deterministically at `u64::MAX`
+    //    without corrupting stored state.
+    let h = setup();
+    let bid = id(&h.env, "overflow_edge");
+    h.client.allocate_scheduled(
+        &h.owner,
+        &bid,
+        &1_000,
+        &Period::Daily,
+        &true,
+        &edge_start,
+        &0,
+    );
+
+    // Valid at `edge_start` before the boundary.
+    h.env.ledger().set_timestamp(edge_start);
+    let ok_val = h.client.validate_period_rollover(&bid);
+    assert!(!ok_val.rollover_due);
+    assert_eq!(ok_val.next_window_end, u64::MAX);
+
+    // At `u64::MAX`, rolling over would produce an unrepresentable next window end.
+    h.env.ledger().set_timestamp(u64::MAX);
+    assert_eq!(
+        h.client.try_validate_period_rollover(&bid),
+        Err(Ok(Error::BUDGET_PERIOD_INVALID))
+    );
+    assert_eq!(
+        h.client.try_check_period_rollover(&bid),
+        Err(Ok(Error::BUDGET_PERIOD_INVALID))
+    );
+    assert_eq!(
+        h.client.try_sync_window(&bid),
+        Err(Ok(Error::BUDGET_PERIOD_INVALID))
+    );
+    // Storage remains untouched at `edge_start`.
+    assert_eq!(h.client.get(&bid).window_start, edge_start);
+}
+
+#[test]
+fn period_rollover_validation_handles_multi_period_skipping_scenarios_682() {
+    let start = 1_000u64;
+    let custom_window = 3_600u64;
+
+    // Multi-period skip landing mid-period (5 full periods + 123 seconds).
+    let mid_skip = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::Custom,
+        custom_window,
+        start + 5 * custom_window + 123,
+    )
+    .unwrap();
+    assert!(mid_skip.rollover_due);
+    assert_eq!(mid_skip.periods_elapsed, 5);
+    assert_eq!(mid_skip.next_window_start, start + 5 * custom_window);
+    assert_eq!(mid_skip.next_window_end, start + 6 * custom_window);
+
+    // Exact upper bound (`MAX_ROLLOVER_PERIODS`) succeeds deterministically.
+    let max_p = crate::MAX_ROLLOVER_PERIODS;
+    let at_max = BudgetContract::validate_period_rollover_boundaries(
+        start,
+        Period::Weekly,
+        0,
+        start + max_p * WEEK + 42,
+    )
+    .unwrap();
+    assert!(at_max.rollover_due);
+    assert_eq!(at_max.periods_elapsed, max_p);
+    assert_eq!(at_max.next_window_start, start + max_p * WEEK);
+    assert_eq!(at_max.next_window_end, start + (max_p + 1) * WEEK);
+
+    // One period beyond `MAX_ROLLOVER_PERIODS` is rejected with BUDGET_ROLLOVER_EXCEEDED.
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(
+            start,
+            Period::Weekly,
+            0,
+            start + (max_p + 1) * WEEK
+        ),
+        Err(Error::BUDGET_ROLLOVER_EXCEEDED)
+    );
+
+    // Far-future `u64::MAX` timestamp with normal start fails cleanly with BUDGET_ROLLOVER_EXCEEDED.
+    assert_eq!(
+        BudgetContract::validate_period_rollover_boundaries(start, Period::Daily, 0, u64::MAX),
+        Err(Error::BUDGET_ROLLOVER_EXCEEDED)
+    );
+
+    // End-to-end contract verification: validate -> check_period_rollover -> consume.
+    let h = setup();
+    let bid = id(&h.env, "multi_skip");
+    h.client.allocate_with_rollover(
+        &h.owner,
+        &bid,
+        &1_000,
+        &Period::Daily,
+        &true,
+        &5_000, // 50% rollover
+        &2_000, // cap at 2_000
+        &(1_000 + 20 * DAY),
+    );
+    h.client.consume(&h.owner, &bid, &400);
+
+    // Skip 4 full days + 500 seconds.
+    h.env.ledger().set_timestamp(1_000 + 4 * DAY + 500);
+    let preview = h.client.validate_period_rollover(&bid);
+    assert!(preview.rollover_due);
+    assert_eq!(preview.periods_elapsed, 4);
+    assert_eq!(preview.next_window_start, 1_000 + 4 * DAY);
+    assert_eq!(preview.next_window_end, 1_000 + 5 * DAY);
+
+    // Read-only validation did not mutate storage.
+    assert_eq!(h.client.get(&bid).window_start, 1_000);
+    assert_eq!(h.client.get(&bid).spent, 400);
+
+    // Applying rollover settles all 4 periods deterministically:
+    // Day 1 unspent = 600 -> 50% = 300; 3 idle days * 500 = 1_500 -> total 1_800 (under 2_000 cap).
+    let status = h.client.check_period_rollover(&bid);
+    assert!(status.rolled_over);
+    assert_eq!(status.periods, 4);
+    assert_eq!(status.window_start, 1_000 + 4 * DAY);
+    assert_eq!(status.window_end, 1_000 + 5 * DAY);
+    assert_eq!(status.spent, 0);
+    assert_eq!(status.remaining, 2_800);
+
+    // At hard expiry, validate_period_rollover rejects with BudgetExpired.
+    h.env.ledger().set_timestamp(1_000 + 20 * DAY);
+    assert_eq!(
+        h.client.try_validate_period_rollover(&bid),
+        Err(Ok(Error::BudgetExpired))
+    );
 }

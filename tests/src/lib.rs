@@ -51,6 +51,8 @@ pub mod proposal_timelock;
 #[cfg(test)]
 pub mod proposal_to_wallet_execution;
 #[cfg(test)]
+pub mod protocol_hardening;
+#[cfg(test)]
 pub mod registry_batch;
 #[cfg(test)]
 pub mod registry_upgrade;
@@ -62,6 +64,8 @@ pub mod treasury_transfer_auth;
 pub mod treasury_withdrawal_time_lock;
 #[cfg(test)]
 pub mod upgrade_validation;
+#[cfg(test)]
+pub mod wallet_policy_enforcement_flow;
 #[cfg(test)]
 pub mod wallet_policy_violation_events;
 #[cfg(test)]

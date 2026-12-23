@@ -653,7 +653,7 @@ impl EscrowContract {
         };
         store_escrow(&env, id, &escrow);
 
-        events::escrow_created(&env, id, &sender, &recipient, &arbiter);
+        events::escrow_created_v2(&env, id, &sender, &recipient, &assets, unlock_time);
         events::escrow_funded(&env, id, &sender, funded_amount);
         events::emit(
             &env,
@@ -736,12 +736,8 @@ impl EscrowContract {
         };
         store_escrow(&env, id, &escrow);
 
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("funded"),
-            (id, sender.clone(), recipient.clone(), assets.clone()),
-        );
+        events::escrow_created_v2(&env, id, &sender, &recipient, &assets, effective_deadline);
+        events::escrow_funded(&env, id, &sender, funded_amount);
         events::emit(
             &env,
             events::topic::ESCROW,
@@ -755,16 +751,6 @@ impl EscrowContract {
                 schedule.start_time,
                 schedule.end_time,
             ),
-        );
-        events::publish(
-            &env,
-            ContractEvent::EscrowCreated {
-                escrow_id: id,
-                sender,
-                recipient,
-                assets,
-                deadline: effective_deadline,
-            },
         );
         Ok(id)
     }
@@ -833,16 +819,7 @@ impl EscrowContract {
                 unlock_time,
             ),
         );
-        events::publish(
-            &env,
-            ContractEvent::EscrowCreated {
-                escrow_id: id,
-                sender,
-                recipient,
-                assets,
-                deadline: unlock_time,
-            },
-        );
+        events::escrow_created_v2(&env, id, &sender, &recipient, &assets, unlock_time);
         Ok(id)
     }
 
@@ -875,27 +852,7 @@ impl EscrowContract {
         escrow.state = EscrowState::Funded;
         store_escrow(&env, id, &escrow);
 
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("funded"),
-            (
-                id,
-                escrow.sender.clone(),
-                escrow.recipient.clone(),
-                escrow.assets.clone(),
-            ),
-        );
-        events::publish(
-            &env,
-            ContractEvent::EscrowCreated {
-                escrow_id: id,
-                sender: escrow.sender.clone(),
-                recipient: escrow.recipient.clone(),
-                assets: escrow.assets.clone(),
-                deadline: escrow.deadline,
-            },
-        );
+        events::escrow_funded(&env, id, &sender, total);
         Ok(())
     }
 
@@ -953,6 +910,11 @@ impl EscrowContract {
             symbol_short!("withdraw"),
             (id, caller, amount, escrow.released_amount),
         );
+        // Issue #777 — a vested withdrawal is a fund release like any other:
+        // publish the same structured `EscrowFundsReleased` event `release`
+        // does, carrying the amount actually moved this call (not the
+        // escrow's total assets, since a withdrawal may be partial).
+        events::escrow_funds_released(&env, id, &escrow.recipient, amount);
         Ok(escrow.released_amount)
     }
 
@@ -1022,6 +984,9 @@ impl EscrowContract {
                 symbol_short!("claimed"),
                 (id, caller, claimable),
             );
+            // Issue #777 — same structured `EscrowFundsReleased` event
+            // `release`/`withdraw` publish, for the amount this claim moved.
+            events::escrow_funds_released(&env, id, &escrow.recipient, claimable);
             Ok(claimable)
         } else {
             // `Created`: the escrow was initialized but never funded, so the
@@ -1156,12 +1121,6 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_released(&env, id, &escrow.recipient, remaining);
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("released"),
-            (id, arbiter, release_amount),
-        );
         Ok(())
     }
 
@@ -1225,12 +1184,6 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_refunded(&env, id, &escrow.sender, remaining);
-        events::emit(
-            &env,
-            events::topic::ESCROW,
-            symbol_short!("refunded"),
-            (id, caller),
-        );
         Ok(())
     }
 
@@ -1470,6 +1423,88 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// The milestone-escrow counterpart to [`Self::cleanup_expired`] (Issue
+    /// #606).
+    ///
+    /// [`Self::cleanup_expired`] and [`Self::refund_expired`] both refuse a
+    /// milestone escrow via [`Self::reject_milestone_settlement`], because
+    /// their whole-balance refund math (`funded_amount - released_amount`)
+    /// does not know about per-milestone payouts — only the milestone-aware
+    /// paths ([`Self::cancel_remaining_milestones`], and the milestone branch
+    /// of [`Self::cancel`]) compute the correct unreleased remainder
+    /// (`funded_amount - set.released_amount`). Those paths, though, are
+    /// gated to the sender and arbiter: if neither ever calls them on a
+    /// timed-out milestone escrow, it has no permissionless path to reclaim
+    /// its ledger footprint at all, unlike every other escrow shape. This
+    /// entrypoint is that missing path.
+    ///
+    /// Permissionless, like [`Self::cleanup_expired`]: any keeper may call it
+    /// once the escrow has timed out (same timing gates as
+    /// [`Self::require_expired_for_cleanup`], re-derived here because that
+    /// helper's own milestone rejection is exactly what this function must
+    /// not inherit) and remaining custody still returns to `escrow.sender`.
+    /// If the sender or arbiter already called
+    /// [`Self::cancel_remaining_milestones`] first, the unreleased remainder
+    /// was refunded then (`set.cancelled` is `true`) and this call only
+    /// reclaims storage — no double payout, checked arithmetic throughout.
+    pub fn cleanup_expired_milestones(env: Env, id: u64) -> Result<(), Error> {
+        let escrow = load_escrow(&env, id)?;
+        let set: MilestoneSet = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Milestones(id))
+            .ok_or(Error::NotFound)?;
+        // `Refunded` is admitted only alongside `set.cancelled`: that is the
+        // state `cancel_remaining_milestones` leaves behind, and the only way
+        // a milestone escrow reaches `Refunded` at all (the generic refund
+        // paths refuse milestone escrows outright). `Released` (every
+        // milestone completed) has nothing left to reclaim and stays refused.
+        let already_cancelled = set.cancelled;
+        let settleable = matches!(escrow.state, EscrowState::Funded | EscrowState::Expired)
+            || (escrow.state == EscrowState::Refunded && already_cancelled);
+        if !settleable {
+            return Err(Error::EscrowAlreadySettled);
+        }
+        let now = env.ledger().timestamp();
+        if now < escrow.deadline {
+            return Err(Error::EscrowNotExpired);
+        }
+        if now < Self::grace_end(&escrow)? {
+            return Err(Error::GraceActive);
+        }
+        Self::require_refund_window_open(&env, &escrow)?;
+
+        // Already settled by a prior `cancel_remaining_milestones` call: the
+        // unreleased remainder was refunded then, so this call is a pure
+        // storage reclaim and must not transfer anything a second time.
+        let remaining = if already_cancelled {
+            0
+        } else {
+            checked_sub(escrow.funded_amount, set.released_amount)?
+        };
+
+        Self::cleanup_expired_escrow_storage(&env, id);
+        Self::transfer_all(&env, &escrow, &escrow.sender, remaining)?;
+
+        events::escrow_expired(&env, id, &escrow.sender, remaining);
+        events::publish(
+            &env,
+            ContractEvent::EscrowRefunded {
+                escrow_id: id,
+                sender: escrow.sender.clone(),
+                assets: escrow.assets.clone(),
+            },
+        );
+        events::escrow_funds_refunded(&env, id, &escrow.sender, remaining);
+        events::emit(
+            &env,
+            events::topic::ESCROW,
+            symbol_short!("clean_ms"),
+            (id, escrow.sender.clone()),
+        );
+        Ok(())
+    }
+
     /// Refund time-locked escrow after unlock_time / deadline has elapsed.
     pub fn refund_timelock(env: Env, caller: Address, id: u64) -> Result<(), Error> {
         caller.require_auth();
@@ -1681,10 +1716,7 @@ impl EscrowContract {
             },
         );
         events::escrow_funds_refunded(&env, id, &escrow.sender, remaining);
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("em_cancel")),
-            (id, caller),
-        );
+        events::escrow_emergency_cancelled(&env, id, &caller);
         Ok(())
     }
 

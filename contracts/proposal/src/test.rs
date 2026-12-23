@@ -2847,3 +2847,97 @@ fn every_lifecycle_transition_publishes_a_standard_state_event() {
         (ProposalState::Executed as u32, ProposalState::Closed as u32)
     );
 }
+
+#[test]
+fn proposal_creation_rejects_zero_and_oversized_threshold() {
+    let h = setup(3);
+    let zero_res = h.client.try_create(
+        &h.proposer,
+        &String::from_str(&h.env, "acme"),
+        &String::from_str(&h.env, "wallet-1"),
+        &String::from_str(&h.env, "policy-1"),
+        &approver_vec(&h),
+        &dep_vec(&h, &[]),
+        &0,
+        &vec![&h.env],
+        &ProposalTiming {
+            voting_duration: 0,
+            expires_at: 10_000,
+            grace_period: 0,
+        },
+    );
+    assert_eq!(zero_res, Err(Ok(Error::InvalidThreshold)));
+
+    let oversized_res = h.client.try_create(
+        &h.proposer,
+        &String::from_str(&h.env, "acme"),
+        &String::from_str(&h.env, "wallet-1"),
+        &String::from_str(&h.env, "policy-1"),
+        &approver_vec(&h),
+        &dep_vec(&h, &[]),
+        &99,
+        &vec![&h.env],
+        &ProposalTiming {
+            voting_duration: 0,
+            expires_at: 10_000,
+            grace_period: 0,
+        },
+    );
+    assert_eq!(oversized_res, Err(Ok(Error::InvalidThreshold)));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #771: quorum/threshold edge cases — zero-weight participants.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn underlying_multisig_rejects_a_zero_weight_participant_outright() {
+    // A "zero weight participant" can never reach a live proposal's vote
+    // tally: the multisig the proposal contract defers to refuses to
+    // register one in the first place (`Error::InvalidSignerWeight`), both
+    // at `initialize` and at `add_signer`. This pins that guarantee at the
+    // integration boundary the proposal contract actually relies on — if it
+    // were ever weakened, a zero-weight voter could cast a ballot that costs
+    // nothing but still displays as "voted" without moving the tally, which
+    // would be a quorum-counting bug for any off-chain consumer that infers
+    // participation from vote presence rather than weight.
+    let h = setup(2);
+    let zero_weight_signer = Address::generate(&h.env);
+
+    let multisig = MultiSigContractClient::new(&h.env, &h.multisig);
+    let res = multisig.try_add_signer(&h.approvers[0], &zero_weight_signer, &0);
+    assert_eq!(res, Err(Ok(Error::InvalidSignerWeight)));
+
+    // A proposal's own tally is therefore never diluted by a participant who
+    // contributes nothing: every signer the harness can vote with carries
+    // positive weight, so quorum math never has to special-case a zero.
+    let id = create(&h, 2, 10_000);
+    h.client.approve(&h.approvers[0], &id);
+    assert_eq!(h.client.get(&id).approval_weight, 1);
+    assert_eq!(h.client.state(&id), ProposalState::Pending);
+    h.client.approve(&h.approvers[1], &id);
+    assert_eq!(h.client.get(&id).approval_weight, 2);
+    assert_eq!(h.client.state(&id), ProposalState::Approved);
+}
+
+#[test]
+fn underlying_multisig_rejects_a_zero_weight_signer_at_initialization() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let mut signers = Vec::new(&env);
+    signers.push_back(SignerWeight {
+        address: a,
+        weight: 1,
+    });
+    signers.push_back(SignerWeight {
+        address: b,
+        weight: 0,
+    });
+
+    let multisig_id = env.register_contract(None, MultiSigContract);
+    let multisig = MultiSigContractClient::new(&env, &multisig_id);
+    let res = multisig.try_initialize(&signers, &1);
+    assert_eq!(res, Err(Ok(Error::InvalidSignerWeight)));
+}
