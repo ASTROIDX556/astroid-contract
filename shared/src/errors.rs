@@ -817,6 +817,18 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const ESCROW_NOT_EXPIRED: Error = Error::EscrowNotExpired;
 
+    /// DUPLICATE_VOTE (Issue #648): the multi-sig vote path's name for "this
+    /// approver already voted on this proposal". A named alias of
+    /// [`Error::AlreadySigned`], so the wire code is unchanged. The `Error`
+    /// enum is at Soroban's 50-case limit, so this adds a name, not a code.
+    #[allow(non_upper_case_globals)]
+    pub const DuplicateVote: Error = Error::AlreadySigned;
+
+    /// PROPOSAL_EXPIRED_ERROR (Issue #648): the multi-sig vote/execute path's
+    /// name for "the proposal's deadline has passed". A named alias of
+    /// [`Error::ProposalExpired`], so the wire code is unchanged.
+    #[allow(non_upper_case_globals)]
+    pub const ProposalExpiredError: Error = Error::ProposalExpired;
     /// ESCROW_NOT_READY (Issue #617): named constant for the beneficiary-facing
     /// "claim/refund attempted before the release clock matured" refusal. A
     /// named alias of [`Error::TimeLockActive`] (81) — the exact code `claim`
