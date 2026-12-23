@@ -58,6 +58,73 @@ pub fn escrow_funded(env: &Env, escrow_id: u64, sender: &Address, amount: i128) 
         (sender.clone(), amount),
     );
 }
+
+/// Standardized wallet transfer event payload (Issue #462 / #538).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalletTransferEvent {
+    pub wallet_id: u64,
+    pub from: Address,
+    pub to: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Standardized treasury allocation event payload (Issue #462 / #538).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryAllocationEvent {
+    pub org: String,
+    pub recipient: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Publishes a wallet value movement as the canonical
+/// [`ContractEvent::TransferExecuted`], so an indexer dispatches on
+/// `topic[0]` alone and the wallet publishes no ad-hoc `("wallet", ...)`
+/// topics. `_wallet_id` is kept so call sites stay explicit about which wallet
+/// the movement belongs to.
+pub fn emit_wallet_transfer(
+    env: &Env,
+    _wallet_id: u64,
+    from: &Address,
+    to: &Address,
+    asset: &Address,
+    amount: i128,
+) {
+    publish(
+        env,
+        ContractEvent::TransferExecuted {
+            from: from.clone(),
+            to: to.clone(),
+            asset: asset.clone(),
+            amount,
+        },
+    );
+}
+
+pub fn emit_treasury_allocation(
+    env: &Env,
+    org: &String,
+    recipient: &Address,
+    asset: &Address,
+    amount: i128,
+) {
+    let timestamp = env.ledger().timestamp();
+    env.events().publish(
+        (topic::TREASURY, symbol_short!("allocate"), org.clone()),
+        TreasuryAllocationEvent {
+            org: org.clone(),
+            recipient: recipient.clone(),
+            asset: asset.clone(),
+            amount,
+            timestamp,
+        },
+    );
+}
 /// Canonical topic categories (Issue #493).
 ///
 /// The first topic of every tuple-topic event is one of these symbols. They
@@ -348,6 +415,16 @@ pub enum ContractEvent {
     },
     /// A per-asset velocity ceiling was removed from a wallet.
     WalletVelocityLimitCleared { wallet_id: u64, asset: Address },
+    /// A transfer was blocked by a wallet's rolling spending velocity guardrail
+    /// (Issue #588).
+    WalletVelocityLimitExceeded {
+        wallet_id: u64,
+        asset: Address,
+        attempted_amount: i128,
+        current_spent: i128,
+        max_amount: i128,
+        window_seconds: u64,
+    },
     /// A per-wallet rate limit was set. A `window_seconds` of `0` reports that
     /// the limit was disabled and its usage cleared; a `0` cap means that
     /// dimension is unlimited.
@@ -447,6 +524,14 @@ pub enum ContractEvent {
         action: Symbol,
         amount: i128,
     },
+    /// A budget's spending limit was adjusted (`set_limit` or `fund` operations).
+    /// Carries the old and new limits so external monitoring can track the change.
+    BudgetLimitAdjusted {
+        budget_id: String,
+        old_limit: i128,
+        new_limit: i128,
+        authorizer: Address,
+    },
     /// A budget period rolled over: unspent allowance carried into the next period
     /// (or reset when rollover is disabled). This is the canonical rollover event
     /// off-chain consumers should index for period-boundary tracking.
@@ -456,8 +541,56 @@ pub enum ContractEvent {
         carry_over: i128,
         new_window_start: u64,
     },
+    /// A policy was created with initial configuration.
+    PolicyCreated { policy_id: String, owner: Address },
+    /// A policy's rule or configuration was modified.
+    PolicyModified {
+        policy_id: String,
+        action: Symbol,
+        modified_by: Address,
+    },
+    /// A policy's rule or configuration item was removed.
+    PolicyRevoked {
+        policy_id: String,
+        item_type: Symbol,
+        item_id: String,
+        revoked_by: Address,
+    },
+    /// A policy's spending threshold or allowance was updated.
+    PolicyThresholdUpdated {
+        policy_id: String,
+        asset: Address,
+        old_limit: i128,
+        new_limit: i128,
+        updated_by: Address,
+    },
     /// A policy rejected a transfer.
     PolicyViolation { policy_id: String, reason: Symbol },
+    /// Spending velocity rate limit exceeded.
+    PolicyVelocityExceeded {
+        policy_id: String,
+        agent: Address,
+        amount: i128,
+        limit: i128,
+        window_seconds: u64,
+    },
+    /// A policy allowed a transfer (Issue #774): the counterpart of
+    /// `PolicyViolation` so an indexer can account for every evaluated
+    /// transaction, approved or denied, without inferring an approval from
+    /// the absence of a violation event.
+    PolicyApproved {
+        policy_id: String,
+        asset: Address,
+        recipient: Address,
+        amount: i128,
+    },
+    /// A policy rejected a transfer because its configured duration expired
+    /// (`checked_at >= expired_at`, Issue #587).
+    PolicyExpired {
+        policy_id: String,
+        expired_at: u64,
+        checked_at: u64,
+    },
     /// An escrow was created and funded: custody of the listed assets moved
     /// from the sender to the contract (Issue #292).
     EscrowCreated {
@@ -661,6 +794,26 @@ pub fn publish(env: &Env, event: ContractEvent) {
                 (wallet_id, asset),
             );
         }
+        ContractEvent::WalletVelocityLimitExceeded {
+            wallet_id,
+            asset,
+            attempted_amount,
+            current_spent,
+            max_amount,
+            window_seconds,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "WalletVelocityLimitExceeded"),),
+                (
+                    wallet_id,
+                    asset,
+                    attempted_amount,
+                    current_spent,
+                    max_amount,
+                    window_seconds,
+                ),
+            );
+        }
         ContractEvent::WalletRateLimitSet {
             wallet_id,
             max_volume,
@@ -748,6 +901,17 @@ pub fn publish(env: &Env, event: ContractEvent) {
                 (budget_id, action, amount),
             );
         }
+        ContractEvent::BudgetLimitAdjusted {
+            budget_id,
+            old_limit,
+            new_limit,
+            authorizer,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "BudgetLimitAdjusted"),),
+                (budget_id, old_limit, new_limit, authorizer),
+            );
+        }
         ContractEvent::BudgetRollover {
             budget_id,
             periods_elapsed,
@@ -759,9 +923,79 @@ pub fn publish(env: &Env, event: ContractEvent) {
                 (budget_id, periods_elapsed, carry_over, new_window_start),
             );
         }
+        ContractEvent::PolicyCreated { policy_id, owner } => {
+            env.events()
+                .publish((Symbol::new(env, "PolicyCreated"),), (policy_id, owner));
+        }
+        ContractEvent::PolicyModified {
+            policy_id,
+            action,
+            modified_by,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyModified"),),
+                (policy_id, action, modified_by),
+            );
+        }
+        ContractEvent::PolicyRevoked {
+            policy_id,
+            item_type,
+            item_id,
+            revoked_by,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyRevoked"),),
+                (policy_id, item_type, item_id, revoked_by),
+            );
+        }
+        ContractEvent::PolicyThresholdUpdated {
+            policy_id,
+            asset,
+            old_limit,
+            new_limit,
+            updated_by,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyThresholdUpdated"),),
+                (policy_id, asset, old_limit, new_limit, updated_by),
+            );
+        }
         ContractEvent::PolicyViolation { policy_id, reason } => {
             env.events()
                 .publish((Symbol::new(env, "PolicyViolation"),), (policy_id, reason));
+        }
+        ContractEvent::PolicyVelocityExceeded {
+            policy_id,
+            agent,
+            amount,
+            limit,
+            window_seconds,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyVelocityExceeded"),),
+                (policy_id, agent, amount, limit, window_seconds),
+            );
+        }
+        ContractEvent::PolicyApproved {
+            policy_id,
+            asset,
+            recipient,
+            amount,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyApproved"),),
+                (policy_id, asset, recipient, amount),
+            );
+        }
+        ContractEvent::PolicyExpired {
+            policy_id,
+            expired_at,
+            checked_at,
+        } => {
+            env.events().publish(
+                (Symbol::new(env, "PolicyExpired"),),
+                (policy_id, expired_at, checked_at),
+            );
         }
         ContractEvent::TreasuryFrozen { org } => {
             env.events()
@@ -1018,6 +1252,17 @@ pub fn escrow_funds_refunded(env: &Env, escrow_id: u64, recipient: &Address, amo
     emit_refund(env, escrow_id, recipient, amount);
 }
 
+/// Published when an escrow is emergency-cancelled by an authorized caller.
+pub fn escrow_emergency_cancelled(env: &Env, escrow_id: u64, caller: &Address) {
+    emit_for(
+        env,
+        topic::ESCROW,
+        symbol_short!("em_cancel"),
+        escrow_id,
+        caller.clone(),
+    );
+}
+
 /// `EscrowExpired` — topic `("EscrowExpired",)`, data [`EscrowExpiration`].
 ///
 /// Published by `escrow::expire` when a keeper marks a timed-out escrow and by
@@ -1186,6 +1431,127 @@ pub fn proposal_executed(env: &Env, proposal_id: u64) {
     emit(env, topic::PROPOSAL, symbol_short!("executed"), proposal_id);
 }
 
+/// Topic action of the proposal lifecycle events (Issue #584).
+pub const PROPOSAL_LIFECYCLE: Symbol = symbol_short!("lifecycle");
+
+/// Lifecycle stage carried by [`ProposalLifecycle::stage`]: the proposal was
+/// created.
+pub const PROPOSAL_STAGE_CREATED: Symbol = symbol_short!("created");
+/// Lifecycle stage: a signer approved the proposal.
+pub const PROPOSAL_STAGE_APPROVED: Symbol = symbol_short!("approved");
+/// Lifecycle stage: the proposal was executed.
+pub const PROPOSAL_STAGE_EXECUTED: Symbol = symbol_short!("executed");
+
+/// Typed payload of the proposal lifecycle events (Issue #584).
+///
+/// One schema covers creation, approval and execution, so an indexer can
+/// follow a proposal through its whole life by decoding a single struct:
+///
+/// * `proposal_id` — the proposal, also published as the third topic;
+/// * `actor` — the proposer, approver or executor, by stage;
+/// * `stage` — one of [`PROPOSAL_STAGE_CREATED`], [`PROPOSAL_STAGE_APPROVED`]
+///   or [`PROPOSAL_STAGE_EXECUTED`];
+/// * `approval_weight` / `threshold` — the live tally and the weight it is
+///   measured against at that moment;
+/// * `executed` — the proposal's execution status after the transition.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProposalLifecycle {
+    pub proposal_id: u64,
+    pub actor: Address,
+    pub stage: Symbol,
+    pub approval_weight: u32,
+    pub threshold: u32,
+    pub executed: bool,
+}
+
+fn proposal_lifecycle(
+    env: &Env,
+    stage: Symbol,
+    proposal_id: u64,
+    actor: &Address,
+    approval_weight: u32,
+    threshold: u32,
+    executed: bool,
+) {
+    emit_for(
+        env,
+        topic::PROPOSAL,
+        PROPOSAL_LIFECYCLE,
+        proposal_id,
+        ProposalLifecycle {
+            proposal_id,
+            actor: actor.clone(),
+            stage,
+            approval_weight,
+            threshold,
+            executed,
+        },
+    );
+}
+
+/// `ProposalLifecycle` (created) — topic `("proposal", "lifecycle", id)`.
+/// Published alongside [`proposal_created`] once the proposal is stored;
+/// `approval_weight` already includes the proposer's own weight.
+pub fn proposal_lifecycle_created(
+    env: &Env,
+    proposal_id: u64,
+    proposer: &Address,
+    approval_weight: u32,
+    threshold: u32,
+) {
+    proposal_lifecycle(
+        env,
+        PROPOSAL_STAGE_CREATED,
+        proposal_id,
+        proposer,
+        approval_weight,
+        threshold,
+        false,
+    );
+}
+
+/// `ProposalLifecycle` (approved) — topic `("proposal", "lifecycle", id)`.
+/// Published alongside [`proposal_approved`] for every recorded approval.
+pub fn proposal_lifecycle_approved(
+    env: &Env,
+    proposal_id: u64,
+    approver: &Address,
+    approval_weight: u32,
+    threshold: u32,
+) {
+    proposal_lifecycle(
+        env,
+        PROPOSAL_STAGE_APPROVED,
+        proposal_id,
+        approver,
+        approval_weight,
+        threshold,
+        false,
+    );
+}
+
+/// `ProposalLifecycle` (executed) — topic `("proposal", "lifecycle", id)`.
+/// Published alongside [`proposal_executed`] once the proposal is marked
+/// executed; `executed` is always `true`.
+pub fn proposal_lifecycle_executed(
+    env: &Env,
+    proposal_id: u64,
+    executor: &Address,
+    approval_weight: u32,
+    threshold: u32,
+) {
+    proposal_lifecycle(
+        env,
+        PROPOSAL_STAGE_EXECUTED,
+        proposal_id,
+        executor,
+        approval_weight,
+        threshold,
+        true,
+    );
+}
+
 /// `BudgetExceeded` — topic `("budget", "exceeded")`.
 pub fn budget_exceeded(env: &Env, budget_id: &String, requested: i128, remaining: i128) {
     emit(
@@ -1219,6 +1585,44 @@ pub fn budget_exhausted(
     );
 }
 
+/// Utilization levels, in basis points of a budget's effective ceiling, at
+/// which [`budget_utilization_warning`] fires (Issue #440): 80% and 95%.
+/// Ordered ascending.
+pub const BUDGET_UTILIZATION_WARNING_BPS: [i128; 2] = [8_000, 9_500];
+
+/// Topic action of [`budget_utilization_warning`].
+pub const BUDGET_UTILIZATION_WARNING: Symbol = symbol_short!("warning");
+
+/// Typed payload of [`budget_utilization_warning`] (Issue #440).
+///
+/// * `budget_id` — the budget whose utilization crossed a warning level;
+/// * `threshold_bps` — the highest level in
+///   [`BUDGET_UTILIZATION_WARNING_BPS`] the spend crossed;
+/// * `spent` — the period's spend counter after the spend;
+/// * `ceiling` — the effective ceiling the level is measured against (base
+///   limit plus rollover credit, less any carried deficit);
+/// * `window_start` — start of the period the warning belongs to.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetUtilizationWarning {
+    pub budget_id: String,
+    pub threshold_bps: i128,
+    pub spent: i128,
+    pub ceiling: i128,
+    pub window_start: u64,
+}
+
+/// `BudgetUtilizationWarning` — topic `("budget", "warning")`, data
+/// [`BudgetUtilizationWarning`] (Issue #440).
+///
+/// Published by a *successful* spend whose new utilization reaches a level in
+/// [`BUDGET_UTILIZATION_WARNING_BPS`] that the period had not reached before,
+/// so an indexer or supervisor sees the budget approaching its ceiling before
+/// a spend is refused. Fires at most once per level per period.
+pub fn budget_utilization_warning(env: &Env, warning: BudgetUtilizationWarning) {
+    emit(env, topic::BUDGET, BUDGET_UTILIZATION_WARNING, warning);
+}
+
 /// `BudgetReplenished` — topic `("budget", "replenish")`.
 ///
 /// Published whenever fresh allowance becomes spendable: a period rollover
@@ -1236,6 +1640,153 @@ pub fn policy_violation(env: &Env, policy_id: &String, reason: Symbol) {
         topic::POLICY,
         symbol_short!("violation"),
         (policy_id.clone(), reason),
+    );
+}
+
+/// `PolicyApproved` (Issue #774) — the allowed counterpart of
+/// [`policy_violation`]: published once a transfer has cleared every policy
+/// gate, so a consumer can observe every evaluated transaction rather than
+/// only its refusals.
+pub fn policy_approved(
+    env: &Env,
+    policy_id: &String,
+    asset: &Address,
+    recipient: &Address,
+    amount: i128,
+) {
+    publish(
+        env,
+        ContractEvent::PolicyApproved {
+            policy_id: policy_id.clone(),
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount,
+        },
+    );
+}
+
+/// Topic action of [`policy_violation_detailed`] (Issue #621).
+pub const POLICY_VIOLATION_DETAIL: Symbol = symbol_short!("viol_dtl");
+
+/// Typed payload of [`policy_violation_detailed`] (Issue #621).
+///
+/// Carries the parameters of the specific transaction a rule rejected, so an
+/// off-chain indexer or monitoring dashboard can audit *why* a spend was
+/// blocked without re-deriving it from the reverted call's arguments (which
+/// Soroban discards along with every other event of a failed invocation —
+/// this is why the emitting call site must be on a non-reverting path, or
+/// must publish before returning the error, same as every other policy
+/// violation event in this module).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyViolationDetail {
+    /// The policy that evaluated the transaction and refused it.
+    pub policy_id: String,
+    /// The `UPPER_SNAKE_CASE`-style sub-reason naming the rule that denied the
+    /// request (e.g. `not_whitelisted`, `above_agent_tx_limit`).
+    pub reason: Symbol,
+    /// The asset the attempted transfer would have moved.
+    pub asset: Address,
+    /// The recipient the attempted transfer would have paid.
+    pub recipient: Address,
+    /// The amount the attempted transfer would have moved.
+    pub amount: i128,
+    /// The ledger timestamp the refusal was decided at.
+    pub rejected_at: u64,
+}
+
+/// `PolicyViolationDetail` — topic `("policy", "viol_dtl", policy_id)`, data
+/// [`PolicyViolationDetail`] (Issue #621).
+///
+/// A richer companion to [`policy_violation`]: where that event carries only
+/// the policy id and the reason symbol, this one also names the attempted
+/// transaction parameters (asset, recipient, amount) so off-chain indexers and
+/// UI clients get immediate, structured visibility into exactly what was
+/// rejected and why, without decoding anything beyond this single payload.
+pub fn policy_violation_detailed(
+    env: &Env,
+    policy_id: &String,
+    reason: Symbol,
+    asset: &Address,
+    recipient: &Address,
+    amount: i128,
+) {
+    emit_for(
+        env,
+        topic::POLICY,
+        POLICY_VIOLATION_DETAIL,
+        policy_id.clone(),
+        PolicyViolationDetail {
+            policy_id: policy_id.clone(),
+            reason,
+            asset: asset.clone(),
+            recipient: recipient.clone(),
+            amount,
+            rejected_at: env.ledger().timestamp(),
+        },
+    );
+}
+
+/// Emit a `PolicyCreated` event when a new policy is registered.
+pub fn policy_created(env: &Env, policy_id: &String, owner: &Address) {
+    publish(
+        env,
+        ContractEvent::PolicyCreated {
+            policy_id: policy_id.clone(),
+            owner: owner.clone(),
+        },
+    );
+}
+
+/// Emit a `PolicyModified` event when a policy configuration is changed.
+pub fn policy_modified(env: &Env, policy_id: &String, action: Symbol, modified_by: &Address) {
+    publish(
+        env,
+        ContractEvent::PolicyModified {
+            policy_id: policy_id.clone(),
+            action,
+            modified_by: modified_by.clone(),
+        },
+    );
+}
+
+/// Emit a `PolicyRevoked` event when a policy rule or configuration item is removed.
+pub fn policy_revoked(
+    env: &Env,
+    policy_id: &String,
+    item_type: Symbol,
+    item_id: &String,
+    revoked_by: &Address,
+) {
+    publish(
+        env,
+        ContractEvent::PolicyRevoked {
+            policy_id: policy_id.clone(),
+            item_type,
+            item_id: item_id.clone(),
+            revoked_by: revoked_by.clone(),
+        },
+    );
+}
+
+/// Emit a `PolicyThresholdUpdated` event when spending limits or allowances change.
+pub fn policy_threshold_updated(
+    env: &Env,
+    policy_id: &String,
+    asset: &Address,
+    old_limit: i128,
+    new_limit: i128,
+    updated_by: &Address,
+) {
+    publish(
+        env,
+        ContractEvent::PolicyThresholdUpdated {
+            policy_id: policy_id.clone(),
+            asset: asset.clone(),
+            old_limit,
+            new_limit,
+            updated_by: updated_by.clone(),
+        },
     );
 }
 
@@ -1957,6 +2508,43 @@ pub fn wallet_velocity_limit_cleared(env: &Env, wallet_id: u64, asset: &Address)
     );
 }
 
+/// `WalletVelocityLimitExceeded` — canonical builder when a transfer breaches
+/// the rolling spending velocity guardrail (Issue #588).
+pub fn wallet_velocity_limit_exceeded(
+    env: &Env,
+    wallet_id: u64,
+    asset: &Address,
+    attempted_amount: i128,
+    current_spent: i128,
+    max_amount: i128,
+    window_seconds: u64,
+) {
+    publish(
+        env,
+        ContractEvent::WalletVelocityLimitExceeded {
+            wallet_id,
+            asset: asset.clone(),
+            attempted_amount,
+            current_spent,
+            max_amount,
+            window_seconds,
+        },
+    );
+}
+
+/// `PolicyExpired` — canonical builder when a time-bounded policy expires
+/// (`checked_at >= expired_at`, Issue #587).
+pub fn policy_expired(env: &Env, policy_id: &String, expired_at: u64, checked_at: u64) {
+    publish(
+        env,
+        ContractEvent::PolicyExpired {
+            policy_id: policy_id.clone(),
+            expired_at,
+            checked_at,
+        },
+    );
+}
+
 /// `WalletRateLimitSet` — canonical builder for rate-limit configuration.
 pub fn wallet_rate_limit_set(
     env: &Env,
@@ -2009,6 +2597,29 @@ where
             budget_id: budget_id.clone(),
             action,
             amount,
+        },
+    );
+}
+
+/// Canonical `BudgetLimitAdjusted` builder for budget limit changes.
+///
+/// Emits a structured event whenever a budget's spending limit is modified
+/// (via `set_limit` or `fund`), capturing the old limit, new limit, and
+/// authorizer for external monitoring services and analytics listeners.
+pub fn budget_limit_adjusted(
+    env: &Env,
+    budget_id: &String,
+    old_limit: i128,
+    new_limit: i128,
+    authorizer: &Address,
+) {
+    publish(
+        env,
+        ContractEvent::BudgetLimitAdjusted {
+            budget_id: budget_id.clone(),
+            old_limit,
+            new_limit,
+            authorizer: authorizer.clone(),
         },
     );
 }
@@ -2200,6 +2811,67 @@ pub fn proposal_pruned_range(env: &Env, count: u32) {
     emit(env, topic::PROPOSAL, symbol_short!("pruned_r"), count);
 }
 
+/// Topic action symbol of [`budget_spend_authorized`] (Issue #608).
+pub const BUDGET_SPEND_AUTHORIZED: Symbol = symbol_short!("spendok");
+
+/// Typed payload of [`budget_spend_authorized`] (Issue #608).
+///
+/// Published once an AI agent's spend has passed every governance check
+/// (policy gate, velocity/rate limits, and the budget's own allowance) and the
+/// wallet or budget contract is about to initiate it. The payload is kept
+/// compact and holds only identifiers and amounts — never signatures, policy
+/// internals or other sensitive configuration — so it stays cheap to emit and
+/// safe to index.
+///
+/// * `budget_id` — the budget the spend was authorized against (also carried
+///   as the third topic, so a subscriber can filter one budget without
+///   decoding the payload);
+/// * `agent` — the account the authorization was granted to;
+/// * `asset` — the asset being spent;
+/// * `amount` — the authorized spend amount;
+/// * `remaining` — the budget's headroom for `asset` immediately afterwards;
+/// * `authorized_at` — the ledger timestamp the authorization was recorded at.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetSpendAuthorized {
+    pub budget_id: String,
+    pub agent: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub remaining: i128,
+    pub authorized_at: u64,
+}
+
+/// `BudgetSpendAuthorized` — topic `("budget", "spendok", budget_id)` (Issue #608).
+///
+/// Published on the passing path only: a spend that fails governance never
+/// reaches this call, and a failing invocation's events are discarded by the
+/// host regardless, so this event is the durable record that an agent's spend
+/// cleared every budget-authorization gate.
+pub fn budget_spend_authorized(
+    env: &Env,
+    budget_id: &String,
+    agent: &Address,
+    asset: &Address,
+    amount: i128,
+    remaining: i128,
+) {
+    emit_for(
+        env,
+        topic::BUDGET,
+        BUDGET_SPEND_AUTHORIZED,
+        budget_id.clone(),
+        BudgetSpendAuthorized {
+            budget_id: budget_id.clone(),
+            agent: agent.clone(),
+            asset: asset.clone(),
+            amount,
+            remaining,
+            authorized_at: env.ledger().timestamp(),
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2226,6 +2898,11 @@ mod tests {
         pub fn proposal(env: Env, voter: Address) {
             proposal_cast(&env, 3, &voter, 40);
             proposal_weight_threshold_crossed(&env, 3, &voter, 40);
+        }
+
+        pub fn budget_spend(env: Env, agent: Address, asset: Address) {
+            let id = String::from_str(&env, "ops");
+            budget_spend_authorized(&env, &id, &agent, &asset, 150, 850);
         }
     }
 
@@ -2314,5 +2991,37 @@ mod tests {
         let got: (u64, Address, u32) = TryFromVal::try_from_val(&env, &data).unwrap();
         assert_eq!(got, (3, voter, 40));
         assert_eq!(count_topic(&env, symbol_short!("weightok")), 1);
+    }
+
+    #[test]
+    fn budget_spend_authorized_emits_standard_topic_and_payload() {
+        let env = Env::default();
+        let agent = Address::generate(&env);
+        let asset = Address::generate(&env);
+        EmitterClient::new(&env, &env.register_contract(None, Emitter))
+            .budget_spend(&agent, &asset);
+
+        let cat: Val = topic::BUDGET.into_val(&env);
+        let act: Val = BUDGET_SPEND_AUTHORIZED.into_val(&env);
+        let data = env
+            .events()
+            .all()
+            .iter()
+            .find(|(_, topics, _)| {
+                topics.len() == 3 && topics.contains(cat) && topics.contains(act)
+            })
+            .map(|(_, _, data)| data)
+            .expect("budget spend authorized event not found");
+        let got: BudgetSpendAuthorized = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(got.budget_id, String::from_str(&env, "ops"));
+        assert_eq!(got.agent, agent);
+        assert_eq!(got.asset, asset);
+        assert_eq!(got.amount, 150);
+        assert_eq!(got.remaining, 850);
+        assert_eq!(got.authorized_at, env.ledger().timestamp());
+
+        // Exactly one BudgetSpendAuthorized event, filed under the budget
+        // domain's standard action symbol, not a bespoke topic.
+        assert_eq!(count_topic(&env, BUDGET_SPEND_AUTHORIZED), 1);
     }
 }

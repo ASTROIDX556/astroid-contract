@@ -40,6 +40,24 @@ pub fn require_non_negative_amount(amount: i128) -> Result<(), Error> {
     Ok(())
 }
 
+/// Require a non-negative policy spending limit or threshold (Issue #764).
+///
+/// A policy's scalar ceilings — `Policy::max_amount`, a per-`(policy, asset)`
+/// allowance limit, an agent's per-transaction or daily spend cap — are
+/// rejected at creation *and* update time when negative, so a malformed
+/// bound can never be stored and later denied every transfer it was meant to
+/// gate. Zero stays the documented "no cap" sentinel everywhere it is already
+/// accepted, so this intentionally matches [`require_non_negative_amount`]'s
+/// range. Reports [`Error::INVALID_POLICY_LIMIT`], which is wire-identical to
+/// [`Error::InvalidAmount`] (12), so no existing consumer's decoded code
+/// changes.
+pub fn require_valid_policy_limit(amount: i128) -> Result<(), Error> {
+    if amount < 0 {
+        return Err(Error::INVALID_POLICY_LIMIT);
+    }
+    Ok(())
+}
+
 /// Require a non-empty string (names, ids, org slugs).
 pub fn require_non_empty(value: &String) -> Result<(), Error> {
     if value.is_empty() {

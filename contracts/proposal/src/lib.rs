@@ -163,6 +163,7 @@
 //! `dependencies`, `dependencies_met`, `vote_bars` and `can_execute` views.
 //! `initialize` also stores the mandatory per-proposal timelock.
 
+pub mod policy_validation;
 mod timelock;
 
 use astroid_interfaces::{MultisigClient, ProposalInterface, UpgradeableInterface};
@@ -626,7 +627,7 @@ impl ProposalContract {
         }
         let akey = DataKey::Approval(id, caller.clone());
         if env.storage().persistent().get(&akey).unwrap_or(false) {
-            return Err(Error::DuplicateVote);
+            return Err(Error::AlreadySigned);
         }
         let multisig_threshold = multisig_client.get_threshold();
         let (previous_approvals, previous_weight) = if proposal.state == ProposalState::Approved {
@@ -643,7 +644,7 @@ impl ProposalContract {
             && previous_weight >= multisig_threshold
             && VoteBars::for_proposal(&proposal).met_by(previous_approvals)
         {
-            return Err(Error::DuplicateVote);
+            return Err(Error::InvalidProposalState);
         }
         env.storage().persistent().set(&akey, &true);
         // Issue #537 — a vote must live as long as the proposal it backs: an
@@ -910,7 +911,7 @@ impl ProposalContract {
             return Err(Error::ProposalDefeated);
         }
         if proposal.is_expired(&env) {
-            return Err(Error::ProposalExpiredError);
+            return Err(Error::ProposalExpired);
         }
         if Self::expire_if_due(&env, id, &mut proposal)? {
             return Ok(());

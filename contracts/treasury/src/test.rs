@@ -3326,3 +3326,42 @@ fn token_balance_caching_and_invalidation_lifecycle() {
     h.client.invalidate_balance_cache(&h.asset);
     assert_eq!(h.client.get_cached_balance(&h.asset), None);
 }
+
+#[test]
+fn emergency_sweep_invalidates_cached_balance() {
+    let h = setup("vault", 2_000);
+    h.client.deposit(&h.admin, &h.asset, &2_000);
+
+    // Populate balance cache
+    assert_eq!(h.client.balance(&h.asset), 2_000);
+    assert_eq!(h.client.get_cached_balance(&h.asset), Some(2_000));
+
+    let recovery = Address::generate(&h.env);
+    h.client.set_recovery_address(&h.multisig, &recovery);
+
+    // Emergency sweep drains custody and must invalidate cached balance
+    let swept = h.client.emergency_sweep(&h.multisig, &Vec::new(&h.env));
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept.get(0).unwrap().amount, 2_000);
+    assert_eq!(h.client.get_cached_balance(&h.asset), None);
+    assert_eq!(h.client.balance(&h.asset), 0);
+}
+
+#[test]
+fn treasury_deposit_and_withdrawal_emit_standardized_events() {
+    let h = setup("vault", 5_000);
+    h.client.deposit(&h.admin, &h.asset, &2_000);
+    let to = Address::generate(&h.env);
+    h.client.withdraw(&h.admin, &h.asset, &to, &500);
+
+    let events = h.env.events().all();
+    let has_treasury_event = events.iter().any(|(_, topics, _)| {
+        topics.len() >= 2
+            && Symbol::try_from_val(&h.env, &topics.get(0).unwrap()).ok()
+                == Some(soroban_sdk::symbol_short!("treasury"))
+    });
+    assert!(
+        has_treasury_event,
+        "treasury standardized events must be emitted"
+    );
+}

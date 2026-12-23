@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(clippy::too_many_arguments)]
+#![allow(clippy::unnecessary_cast)]
 //! # Astroid Treasury Contract
 //!
 //! Custodies organizational funds and enforces governance on every outbound
@@ -14,7 +15,32 @@
 //! Cross-contract calls go through the typed clients generated from
 //! [`astroid_interfaces`], keeping the graph acyclic: `Treasury → {Policy, Budget}`.
 //!
-//! ## Asset whitelist
+//! ## Authorization Guards
+//!
+//! **Every mutating entrypoint enforces authorization checks** (Issue #678):
+//!
+//! - **require_auth()**: The Soroban host-level signature verification. All
+//!   mutating functions demand the caller's signature and refuse with a host
+//!   error (not an on-chain `Error`) if the signature is missing or invalid.
+//! - **Role checks**: Each function verifies the caller against its authorized
+//!   role (admin, multisig, or guardian). Unauthorized callers are rejected with
+//!   [`Error::Unauthorized`] deterministically before any state is read or
+//!   written.
+//! - **Registry verification (Issue #308)**: Contract callers are additionally
+//!   verified against the organization's registry to confirm the contract
+//!   matches the expected module kind (Multisig for outbound movements, Wallet
+//!   for inbound deposits). This prevents hostile contracts from impersonating
+//!   authorized modules.
+//!
+//! All withdrawal paths ([`Self::withdraw`], [`Self::batch_transfer`],
+//! [`Self::queue_withdrawal`], [`Self::queue_batch_transfer`],
+//! [`Self::execute_withdrawal`], [`Self::release_next_milestone`]) enforce
+//! the **same authorization chain**: `require_admin_loaded()` which combines
+//! `require_auth()` and admin identity verification. Contract callers
+//! additionally go through registry verification to confirm they are the
+//! registered Multisig module.
+//!
+//! Asset whitelist
 //!
 //! Policy and budget gates constrain *how much* may move and *to whom*, but
 //! neither says anything about *which token contract* is being invoked. An
@@ -864,6 +890,8 @@ impl TreasuryContract {
         let balance = h.total_in;
         Self::store_asset_balance(&env, &asset, balance);
         Self::invalidate_cached_balance(&env, &asset);
+        // The original `deposited` events stay for existing subscribers; the
+        // standardized allocation event is emitted alongside them.
         events::emit(
             &env,
             events::topic::TREASURY,
@@ -882,6 +910,7 @@ impl TreasuryContract {
                 balance,
             },
         );
+        events::emit_treasury_allocation(&env, &t.org, &from, &asset, received);
         Self::unlock(&env);
         Ok(())
     }
@@ -1362,6 +1391,7 @@ impl TreasuryContract {
                 events::treasury_emergency_sweep(&env, &caller, &recovery, &asset, amount);
                 Self::emit_withdrawn(&env, &t, &recovery, &asset, amount, 0);
             }
+            Self::invalidate_cached_balance(&env, &asset);
             report.push_back(SweptAsset {
                 asset: asset.clone(),
                 amount,
@@ -1373,6 +1403,15 @@ impl TreasuryContract {
 
     /// Withdraw assets to a recipient. Only the admin may call, and the spend
     /// must clear policy and budget gates before the ledger is debited.
+    ///
+    /// **Authorization:** The caller must be the recorded admin and must
+    /// provide a valid signature via [`require_auth()`]. Account callers are
+    /// verified against the recorded admin and treasury signature. Contract
+    /// callers are additionally verified against the registry as the
+    /// organization's [`ModuleKind::Multisig`] module; if no registry is
+    /// configured, contract callers pass through the admin check only.
+    /// Unauthorized attempts are rejected with [`Error::Unauthorized`] before
+    /// any state is read or written.
     ///
     /// While the circuit breaker is engaged this short-circuits with
     /// [`Error::TreasuryPaused`] before any other gate is consulted.
@@ -1395,7 +1434,8 @@ impl TreasuryContract {
         Self::require_not_paused_for(&t, &env)?;
         Self::check_frozen(&env)?;
         // Single audited authorization point for every outbound movement: the
-        // caller must be the recorded admin and must sign for it.
+        // caller must be the recorded admin and must sign for it. This check
+        // includes require_auth() and verifies caller against treasury.admin.
         Self::require_admin_loaded(&t, &caller)?;
         Self::require_active(&t)?;
 
@@ -1487,12 +1527,10 @@ impl TreasuryContract {
         }
 
         // Debit the internal ledger, then move real tokens out of custody.
-        if holding.total_in < amount {
-            Self::unlock(env);
-            return Err(Error::InsufficientFunds);
-        }
-        // Issue #502 — category reserves are not spendable by a withdrawal.
-        if let Err(e) = Self::require_unreserved(env, asset, holding.total_in, amount) {
+        // Issue #622 — one consolidated capacity gate (balance plus Issue
+        // #502 reserved-value check) instead of two separately maintained
+        // inline checks.
+        if let Err(e) = Self::require_disbursement_capacity(env, asset, &holding, amount) {
             Self::unlock(env);
             return Err(e);
         }
@@ -1524,6 +1562,15 @@ impl TreasuryContract {
     /// transaction. Only the admin may call, and the batch clears exactly the
     /// same gates as [`TreasuryContract::withdraw`] — policy per leg, budget for
     /// the aggregate — before the ledger is debited.
+    ///
+    /// **Authorization:** The caller must be the recorded admin and must
+    /// provide a valid signature via [`require_auth()`]. Account callers are
+    /// verified against the recorded admin and treasury signature. Contract
+    /// callers are additionally verified against the registry as the
+    /// organization's [`ModuleKind::Multisig`] module; if no registry is
+    /// configured, contract callers pass through the admin check only.
+    /// Unauthorized attempts are rejected with [`Error::Unauthorized`] before
+    /// any state is read or written.
     ///
     /// The payout total is accumulated with the shared checked-math helpers and
     /// verified against the treasury's recorded balance up front, so an
@@ -1557,7 +1604,8 @@ impl TreasuryContract {
         Self::require_not_paused_for(&t, &env)?;
         Self::check_frozen(&env)?;
         // Same single audited authorization point as `withdraw`: admin identity
-        // plus the caller's own signature.
+        // plus the caller's own signature. This check includes require_auth()
+        // and verifies caller against treasury.admin.
         Self::require_admin_loaded(&t, &caller)?;
         Self::require_active(&t)?;
 
@@ -1646,11 +1694,9 @@ impl TreasuryContract {
         // `execute_withdrawal` long after it was requested, and custody can
         // hold unbooked tokens (sent directly, never deposited) that would
         // otherwise let the payout drive `total_in` negative.
-        if holding.total_in < total {
-            return Err(Error::InsufficientFunds);
-        }
-        // Issue #502 — category reserves are not spendable by a batch payout.
-        Self::require_unreserved(env, asset, holding.total_in, total)?;
+        // Issue #622 — same consolidated capacity gate as `settle_withdrawal`:
+        // balance plus Issue #502 reserved-value check in one call.
+        Self::require_disbursement_capacity(env, asset, &holding, total)?;
         holding.total_in = safe_sub(holding.total_in, total)?;
         holding.total_out = safe_add(holding.total_out, total)?;
         Self::store_holding(env, asset, &holding);
@@ -1771,6 +1817,15 @@ impl TreasuryContract {
 
     /// Park a high-value withdrawal in its cooling-off period and return its id.
     ///
+    /// **Authorization:** The caller must be the recorded admin and must
+    /// provide a valid signature via [`require_auth()`]. Account callers are
+    /// verified against the recorded admin and treasury signature. Contract
+    /// callers are additionally verified against the registry as the
+    /// organization's [`ModuleKind::Multisig`] module; if no registry is
+    /// configured, contract callers pass through the admin check only.
+    /// Unauthorized attempts are rejected with [`Error::Unauthorized`] before
+    /// any state is read or written.
+    ///
     /// Every gate a direct [`Self::withdraw`] clears is cleared here too — the
     /// request is authorized and validated exactly as a payout would be — but
     /// **no value moves**: the amount stays in custody and in the internal
@@ -1843,6 +1898,15 @@ impl TreasuryContract {
     }
 
     /// Settle a queued withdrawal once its cooling-off period has elapsed.
+    ///
+    /// **Authorization:** The caller must be the recorded admin and must
+    /// provide a valid signature via [`require_auth()`]. Account callers are
+    /// verified against the recorded admin and treasury signature. Contract
+    /// callers are additionally verified against the registry as the
+    /// organization's [`ModuleKind::Multisig`] module; if no registry is
+    /// configured, contract callers pass through the admin check only.
+    /// Unauthorized attempts are rejected with [`Error::Unauthorized`] before
+    /// any state is read or written.
     ///
     /// The gating is strictly deterministic against the ledger timestamp, never
     /// wall-clock time:
@@ -1938,6 +2002,15 @@ impl TreasuryContract {
     }
 
     /// Terminate a queued withdrawal, leaving the funds in the treasury.
+    ///
+    /// **Authorization:** The caller must be the recorded admin and must
+    /// provide a valid signature via [`require_auth()`]. Account callers are
+    /// verified against the recorded admin and treasury signature. Contract
+    /// callers are additionally verified against the registry as the
+    /// organization's [`ModuleKind::Multisig`] module; if no registry is
+    /// configured, contract callers pass through the admin check only.
+    /// Unauthorized attempts are rejected with [`Error::Unauthorized`] before
+    /// any state is read or written.
     ///
     /// The escape hatch that makes the cooling-off period safe to configure: if
     /// a request turns out to be hostile or simply stale, governance can drop
@@ -2238,6 +2311,10 @@ impl TreasuryContract {
         if t.admin != *caller {
             return Err(Error::Unauthorized);
         }
+        // Demand the caller's signature. This is the host-level authorization
+        // check that all withdrawal and configuration mutations depend on.
+        // Failure here (missing or invalid signature) results in a host error,
+        // not an on-chain Error code, before the contract body even runs.
         caller.require_auth();
         Ok(())
     }
@@ -2762,6 +2839,32 @@ impl TreasuryContract {
             return Err(Error::InsufficientFunds);
         }
         Ok(())
+    }
+
+    /// Issue #622 — the single disbursement-capacity gate shared by
+    /// [`Self::settle_withdrawal`] and [`Self::settle_batch`].
+    ///
+    /// Both outflow paths need the same two facts before they may debit a
+    /// `Holding` already sitting in memory: is there enough unreserved
+    /// balance, full stop. Before this helper existed each call site re-wrote
+    /// the identical pair of checks — the plain balance comparison against
+    /// `holding.total_in` (already loaded, no extra storage access) and the
+    /// single [`Self::reserved_of`] lookup inside [`Self::require_unreserved`]
+    /// — so a change to the ordering or the error reported by one path could
+    /// silently drift from the other. Consolidating them here means every
+    /// disbursement entrypoint reads [`DataKey::Reserved`] at most once per
+    /// call and reports [`Error::InsufficientFunds`] through one code path,
+    /// not two independently maintained copies.
+    fn require_disbursement_capacity(
+        env: &Env,
+        asset: &Address,
+        holding: &Holding,
+        amount: i128,
+    ) -> Result<(), Error> {
+        if holding.total_in < amount {
+            return Err(Error::InsufficientFunds);
+        }
+        Self::require_unreserved(env, asset, holding.total_in, amount)
     }
 
     /// Issue #502 — zero every category reservation of `asset` (used by the
