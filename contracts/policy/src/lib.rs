@@ -1166,7 +1166,11 @@ impl PolicyContract {
         agent: Address,
         amount: i128,
     ) -> Result<(), Error> {
-        caller.require_auth();
+        // Recording spend mutates the policy's velocity ledger, so it is gated
+        // by the same owner check as every other mutator (Issue #667): a bare
+        // signature from any account would let a stranger burn an agent's
+        // velocity headroom.
+        Self::require_policy_owner(&env, &caller, &policy_id)?;
         Self::check_velocity_limit(env.clone(), policy_id.clone(), agent.clone(), amount)?;
         let now = env.ledger().timestamp();
         let key = DataKey::PolicyVelocitySpend(policy_id.clone(), agent.clone(), now);
@@ -3439,5 +3443,7 @@ impl UpgradeableInterface for PolicyContract {
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_auth_guard;
 #[cfg(test)]
 mod test_spending_limit;
