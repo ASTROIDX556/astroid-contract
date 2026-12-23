@@ -114,39 +114,35 @@ fn balance(h: &Harness, who: &Address) -> i128 {
 }
 
 fn expirations(h: &Harness) -> std::vec::Vec<EscrowExpiration> {
-    let topic: Val = Symbol::new(&h.env, "EscrowExpired").into_val();
+    let topic: Val = Symbol::new(&h.env, "EscrowExpired").into_val(&h.env);
     h.env
         .events()
         .all()
         .iter()
-        .filter_map(|e| {
-            let topics = e.0;
-            if topics.len() > 0 && topics.get(0).unwrap() == topic {
-                EscrowExpiration::try_from_val(&h.env, &e.1).ok()
-            } else {
-                None
-            }
-        })
+        .filter(|(contract, topics, _)| *contract == h.escrow.address && topics.contains(topic))
+        .filter_map(|(_, _, data)| EscrowExpiration::try_from_val(&h.env, &data).ok())
         .collect()
 }
 
 fn refund_settlements(h: &Harness, id: u64) -> std::vec::Vec<EscrowSettlement> {
+    let action: Val = ESCROW_FUNDS_REFUNDED.into_val(&h.env);
+    let escrow_sym: Val = soroban_sdk::symbol_short!("escrow").into_val(&h.env);
     h.env
         .events()
         .all()
         .iter()
-        .filter_map(|e| {
-            let topics = e.0;
-            if topics.len() > 0 && topics.get(0).unwrap() == ESCROW_FUNDS_REFUNDED {
-                let settlement = EscrowSettlement::try_from_val(&h.env, &e.1).ok()?;
-                if settlement.escrow_id == id {
-                    Some(settlement)
-                } else {
-                    None
+        .filter(|(contract, topics, _)| {
+            *contract == h.escrow.address
+                && topics.len() == 3
+                && topics.get(0).unwrap().get_payload() == escrow_sym.get_payload()
+                && topics.get(1).unwrap().get_payload() == action.get_payload()
+        })
+        .filter_map(|(_, topics, data)| {
+            let event_id = u64::try_from_val(&h.env, &topics.get(2).unwrap()).ok()?;
+            if event_id != id {
+                return None;
             }
-            } else {
-                None
-            }
+            EscrowSettlement::try_from_val(&h.env, &data).ok()
         })
         .collect()
 }
@@ -154,113 +150,173 @@ fn refund_settlements(h: &Harness, id: u64) -> std::vec::Vec<EscrowSettlement> {
 #[test]
 fn cleanup_expired_before_expiration_is_rejected() {
     let h = setup();
-    let deadline = START + 1000;
-    let id = create(&h, deadline, GRACE, 0);
+    let id = create(&h, START + 100, GRACE, 0);
 
-    h.env.ledger().with_mut(|l| l.timestamp = deadline);
-    let err = h.env.as_contract(&h.escrow.address, || {
-        astroid_escrow::EscrowContract::refund_expired(h.env.clone(), id)
-    });
-    assert_eq!(err, Err(Error::TimeLockActive));
+    assert_eq!(
+        h.escrow.try_cleanup_expired(&id),
+        Err(Ok(Error::EscrowNotExpired))
+    );
+    assert_eq!(h.escrow.get(&id).state, astroid_escrow::EscrowState::Funded);
+    assert_eq!(balance(&h, &h.sender), AMOUNT * 3);
+    assert_eq!(balance(&h, &h.escrow.address), AMOUNT);
 }
 
 #[test]
 fn cleanup_expired_during_grace_is_rejected() {
     let h = setup();
-    let deadline = START + 1000;
+    let deadline = START + 100;
     let id = create(&h, deadline, GRACE, 0);
 
-    h.env.ledger().with_mut(|l| l.timestamp = deadline + 100);
-    let err = h.env.as_contract(&h.escrow.address, || {
-        astroid_escrow::EscrowContract::refund_expired(h.env.clone(), id)
-    });
-    assert_eq!(err, Err(Error::GraceActive));
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + 1);
+    assert_eq!(
+        h.escrow.try_cleanup_expired(&id),
+        Err(Ok(Error::GraceActive))
+    );
+    assert_eq!(h.escrow.get(&id).state, astroid_escrow::EscrowState::Funded);
+    assert_eq!(balance(&h, &h.escrow.address), AMOUNT);
 }
 
 #[test]
 fn cleanup_expired_refunds_unclaimed_funds_and_frees_storage() {
     let h = setup();
-    let deadline = START + 1000;
+    let deadline = START + 100;
     let id = create(&h, deadline, GRACE, 0);
 
-    let before_sender_bal = balance(&h, &h.sender);
-    let contract_bal = balance(&h, &h.escrow.address);
-    assert_eq!(contract_bal, AMOUNT);
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE);
 
-    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE + 1);
-    h.escrow.refund_expired(&id);
+    h.escrow.cleanup_expired(&id);
 
+    assert_eq!(balance(&h, &h.sender), AMOUNT * 4);
     assert_eq!(balance(&h, &h.escrow.address), 0);
-    assert_eq!(balance(&h, &h.sender), before_sender_bal + AMOUNT);
+    assert_eq!(h.escrow.try_get(&id), Err(Ok(Error::NotFound)));
+    assert_eq!(
+        h.escrow.try_cleanup_expired(&id),
+        Err(Ok(Error::NotFound)),
+        "a second cleanup cannot refund the same custody twice"
+    );
 
-    let err = h.escrow.refund_expired(&id);
-    assert_eq!(err, Err(Error::NotFound));
+    let expired = expirations(&h);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].escrow_id, id);
+    assert_eq!(expired[0].sender, h.sender);
+    assert_eq!(expired[0].amount, AMOUNT);
+    assert_eq!(expired[0].expired_at, deadline + GRACE);
 
-    let exps = expirations(&h);
-    assert_eq!(exps.len(), 1);
-    assert_eq!(exps[0].escrow_id, id);
-    assert_eq!(exps[0].sender, h.sender);
-
-    let settlements = refund_settlements(&h, id);
-    assert_eq!(settlements.len(), 1);
-    assert_eq!(settlements[0].amount, AMOUNT);
+    let refunds = refund_settlements(&h, id);
+    assert_eq!(refunds.len(), 1);
+    assert_eq!(refunds[0].recipient, h.sender);
+    assert_eq!(refunds[0].amount, AMOUNT);
+    assert_eq!(refunds[0].timestamp, deadline + GRACE);
 }
 
 #[test]
 fn cleanup_expired_removes_release_condition_and_approval_entries() {
     let h = setup();
-    let deadline = START + 1000;
+    let deadline = START + 100;
     let (id, participant) = create_with_condition(&h, deadline);
-
-    participant.require_auth();
     h.escrow.approve_release(&participant, &id);
+    assert_eq!(h.escrow.release_approvals(&id).len(), 1);
 
-    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE + 1);
-    h.escrow.refund_expired(&id);
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE);
+    h.escrow.cleanup_expired(&id);
 
-    let cond = h.escrow.try_get_release_condition(&id);
-    assert!(cond.is_err());
+    assert_eq!(
+        h.escrow.try_get_release_condition(&id),
+        Err(Ok(Error::NotFound))
+    );
+    assert_eq!(
+        h.escrow.try_release_approvals(&id),
+        Err(Ok(Error::NotFound))
+    );
+    assert_eq!(h.escrow.try_get(&id), Err(Ok(Error::NotFound)));
+    assert_eq!(balance(&h, &h.sender), AMOUNT * 4);
 }
 
 #[test]
 fn expire_then_cleanup_publishes_one_expiration_event() {
     let h = setup();
-    let deadline = START + 1000;
+    let deadline = START + 100;
     let id = create(&h, deadline, GRACE, 0);
 
-    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE + 1);
-    let _ = h.escrow.expire(&id);
-    h.escrow.refund_expired(&id);
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE);
+    h.escrow.expire(&id);
+    assert_eq!(expirations(&h).len(), 1);
 
-    let exps = expirations(&h);
-    assert_eq!(exps.len(), 1);
+    h.escrow.cleanup_expired(&id);
+
+    assert_eq!(expirations(&h).len(), 1, "expire already announced it");
+    assert_eq!(h.escrow.try_get(&id), Err(Ok(Error::NotFound)));
+    assert_eq!(balance(&h, &h.sender), AMOUNT * 4);
 }
 
 #[test]
 fn cleanup_expired_respects_the_refund_window() {
     let h = setup();
-    let deadline = START + 1000;
-    let refund_window = 2000;
-    let id = create(&h, deadline, GRACE, refund_window);
+    let deadline = START + 100;
+    let window = 50;
+    let id = create(&h, deadline, 0, window);
 
-    let too_late = deadline + GRACE + refund_window + 10;
-    h.env.ledger().with_mut(|l| l.timestamp = too_late);
-    let err = h.escrow.refund_expired(&id);
-    assert_eq!(err, Err(Error::EscrowExpired));
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + window);
+    assert_eq!(
+        h.escrow.try_cleanup_expired(&id),
+        Err(Ok(Error::EscrowExpired))
+    );
+    assert_eq!(h.escrow.get(&id).state, astroid_escrow::EscrowState::Funded);
+    assert_eq!(balance(&h, &h.escrow.address), AMOUNT);
 }
 
 #[test]
 fn cleanup_expired_is_permissionless() {
     let h = setup();
-    let deadline = START + 1000;
+    let deadline = START + 100;
     let id = create(&h, deadline, GRACE, 0);
 
-    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE + 1);
-    let third_party = Address::generate(&h.env);
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE);
+    h.env.set_auths(&[]);
+    h.escrow.cleanup_expired(&id);
 
-    h.env.as_contract(&h.escrow.address, || {
-        astroid_escrow::EscrowContract::refund_expired(h.env.clone(), id)
-    }).unwrap();
+    assert!(h.env.auths().is_empty());
+    assert_eq!(balance(&h, &h.sender), AMOUNT * 4);
+}
 
+// Issue #649: the `refund_expired` entrypoint shares the cleanup guards, so the
+// integration suite also pins its timestamp checks, refund and storage cleanup.
+
+#[test]
+fn refund_expired_before_expiration_and_during_grace_is_rejected() {
+    let h = setup();
+    let deadline = START + 100;
+    let id = create(&h, deadline, GRACE, 0);
+
+    assert_eq!(
+        h.escrow.try_refund_expired(&id),
+        Err(Ok(Error::EscrowNotExpired))
+    );
+
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + 1);
+    assert_eq!(
+        h.escrow.try_refund_expired(&id),
+        Err(Ok(Error::GraceActive))
+    );
+    assert_eq!(h.escrow.get(&id).state, astroid_escrow::EscrowState::Funded);
+    assert_eq!(balance(&h, &h.escrow.address), AMOUNT);
+}
+
+#[test]
+fn refund_expired_returns_funds_to_sender_and_frees_storage() {
+    let h = setup();
+    let deadline = START + 100;
+    let id = create(&h, deadline, GRACE, 0);
+
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE);
+    h.escrow.refund_expired(&id);
+
+    assert_eq!(balance(&h, &h.sender), AMOUNT * 4);
     assert_eq!(balance(&h, &h.escrow.address), 0);
+    assert_eq!(h.escrow.try_get(&id), Err(Ok(Error::NotFound)));
+    assert_eq!(
+        h.escrow.try_refund_expired(&id),
+        Err(Ok(Error::NotFound)),
+        "a second refund cannot return the same custody twice"
+    );
 }
