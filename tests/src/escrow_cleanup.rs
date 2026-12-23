@@ -278,3 +278,45 @@ fn cleanup_expired_is_permissionless() {
     assert!(h.env.auths().is_empty());
     assert_eq!(balance(&h, &h.sender), AMOUNT * 4);
 }
+
+// Issue #649: the `refund_expired` entrypoint shares the cleanup guards, so the
+// integration suite also pins its timestamp checks, refund and storage cleanup.
+
+#[test]
+fn refund_expired_before_expiration_and_during_grace_is_rejected() {
+    let h = setup();
+    let deadline = START + 100;
+    let id = create(&h, deadline, GRACE, 0);
+
+    assert_eq!(
+        h.escrow.try_refund_expired(&id),
+        Err(Ok(Error::EscrowNotExpired))
+    );
+
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + 1);
+    assert_eq!(
+        h.escrow.try_refund_expired(&id),
+        Err(Ok(Error::GraceActive))
+    );
+    assert_eq!(h.escrow.get(&id).state, astroid_escrow::EscrowState::Funded);
+    assert_eq!(balance(&h, &h.escrow.address), AMOUNT);
+}
+
+#[test]
+fn refund_expired_returns_funds_to_sender_and_frees_storage() {
+    let h = setup();
+    let deadline = START + 100;
+    let id = create(&h, deadline, GRACE, 0);
+
+    h.env.ledger().with_mut(|l| l.timestamp = deadline + GRACE);
+    h.escrow.refund_expired(&id);
+
+    assert_eq!(balance(&h, &h.sender), AMOUNT * 4);
+    assert_eq!(balance(&h, &h.escrow.address), 0);
+    assert_eq!(h.escrow.try_get(&id), Err(Ok(Error::NotFound)));
+    assert_eq!(
+        h.escrow.try_refund_expired(&id),
+        Err(Ok(Error::NotFound)),
+        "a second refund cannot return the same custody twice"
+    );
+}
