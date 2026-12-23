@@ -1188,11 +1188,10 @@ impl PolicyContract {
         new_hash: BytesN<32>,
         new_max: i128,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        let mut policy = Self::require_policy_owner(&env, &caller, &policy_id)?;
         // Issue #448 / #764: rotate through the same bound check as creation
         // so a malformed limit cannot be smuggled in through an update.
         require_valid_policy_limit(new_max)?;
-        let mut policy = Self::load(&env, &policy_id)?;
         policy.config_hash = new_hash;
         policy.max_amount = new_max;
         env.storage()
@@ -1214,8 +1213,7 @@ impl PolicyContract {
         policy_id: String,
         enabled: bool,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
-        let mut policy = Self::load(&env, &policy_id)?;
+        let mut policy = Self::require_policy_owner(&env, &caller, &policy_id)?;
         policy.enabled = enabled;
         env.storage()
             .persistent()
@@ -1246,8 +1244,7 @@ impl PolicyContract {
         policy_id: String,
         strategy: PolicyCombinationStrategy,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
-        let mut policy = Self::load(&env, &policy_id)?;
+        let mut policy = Self::require_policy_owner(&env, &caller, &policy_id)?;
         policy.rule_combination_strategy = strategy;
         env.storage()
             .persistent()
@@ -1285,7 +1282,7 @@ impl PolicyContract {
         end_time: u64,
         window_days: u64,
     ) -> Result<(), Error> {
-        Self::require_policy_owner(&env, &caller, &policy_id)?;
+        let mut policy = Self::require_policy_owner(&env, &caller, &policy_id)?;
         // A non-zero day must be able to contain both bounds, otherwise the
         // `now % window_days` arithmetic below would compare times that can
         // never occur. The month cap keeps a mistyped value (e.g. ms instead
@@ -1296,7 +1293,6 @@ impl PolicyContract {
         if window_days > SECONDS_PER_MONTH {
             return Err(Error::InvalidInput);
         }
-        let mut policy = Self::load(&env, &policy_id)?;
         policy.window_start_time = start_time;
         policy.window_end_time = end_time;
         policy.window_days = window_days;
@@ -2772,12 +2768,21 @@ impl PolicyContract {
     }
 
     /// Authenticate `caller` and require it to own `policy_id`.
-    fn require_policy_owner(env: &Env, caller: &Address, policy_id: &String) -> Result<(), Error> {
+    ///
+    /// Returns the policy it loaded for the check so a mutator that goes on to
+    /// edit the record reuses it instead of reading the same persistent entry a
+    /// second time (Issue #639).
+    fn require_policy_owner(
+        env: &Env,
+        caller: &Address,
+        policy_id: &String,
+    ) -> Result<Policy, Error> {
         caller.require_auth();
-        if Self::load(env, policy_id)?.owner != *caller {
+        let policy = Self::load(env, policy_id)?;
+        if policy.owner != *caller {
             return Err(Error::PolicyUnauthorizedSigner);
         }
-        Ok(())
+        Ok(policy)
     }
 
     /// Return the `(policy_id, asset)` allowance with `amount` consumed in the

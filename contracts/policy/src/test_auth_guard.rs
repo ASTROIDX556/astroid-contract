@@ -195,3 +195,52 @@ fn unknown_policy_is_not_found_rather_than_unauthorized() {
         Err(Error::NotFound)
     );
 }
+
+/// Issue #639: the owner check now hands its loaded policy to the mutator
+/// instead of the mutator re-reading it. Each edit must still land on the
+/// stored record, and must change only the field it owns.
+#[test]
+fn owner_edits_persist_and_touch_only_their_own_field() {
+    let f = setup();
+    let p = &f.policy;
+    let id = f.id();
+    let base = p.get(&id);
+
+    p.set_enabled(&f.owner, &id, &false);
+    let after = p.get(&id);
+    assert!(!after.enabled);
+    assert_eq!(after.max_amount, base.max_amount);
+    assert_eq!(after.config_hash, base.config_hash);
+
+    let hash = BytesN::from_array(&f.env, &[5u8; 32]);
+    p.rotate_policy(&f.owner, &id, &hash, &42);
+    let after = p.get(&id);
+    assert_eq!(after.config_hash, hash);
+    assert_eq!(after.max_amount, 42);
+    assert!(!after.enabled, "rotation must not undo an earlier disable");
+
+    p.set_rule_combination_strategy(&f.owner, &id, &PolicyCombinationStrategy::Any);
+    let after = p.get(&id);
+    assert_eq!(
+        after.rule_combination_strategy,
+        PolicyCombinationStrategy::Any
+    );
+    assert_eq!(after.max_amount, 42);
+
+    p.set_transfer_window(&f.owner, &id, &10, &20, &100);
+    let after = p.get(&id);
+    assert_eq!(
+        (
+            after.window_start_time,
+            after.window_end_time,
+            after.window_days
+        ),
+        (10, 20, 100)
+    );
+    assert_eq!(
+        after.rule_combination_strategy,
+        PolicyCombinationStrategy::Any
+    );
+    assert_eq!(after.config_hash, hash);
+    assert_eq!(after.owner, f.owner);
+}

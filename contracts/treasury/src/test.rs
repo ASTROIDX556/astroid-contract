@@ -388,6 +388,45 @@ fn governance_adds_and_removes_approved_assets() {
     );
 }
 
+/// Issue #660: the stored approved-asset count is derived from the list in
+/// memory, so it must stay equal to the list length through any sequence of
+/// adds, removes and refused duplicate/unknown operations.
+#[test]
+fn approved_asset_count_tracks_the_list_through_mixed_changes() {
+    let h = setup("vault", 0);
+    let a = unapproved_token(&h, 0);
+    let b = unapproved_token(&h, 0);
+    let check = |expected: u32| {
+        assert_eq!(h.client.approved_asset_count(), expected);
+        assert_eq!(h.client.approved_assets().len(), expected);
+    };
+    check(1);
+
+    h.client.add_approved_asset(&h.admin, &a);
+    h.client.add_approved_asset(&h.admin, &b);
+    check(3);
+
+    // Refused operations leave the count untouched.
+    assert_eq!(
+        h.client.try_add_approved_asset(&h.admin, &a),
+        Err(Ok(Error::AlreadyExists))
+    );
+    check(3);
+    h.client.remove_approved_asset(&h.admin, &a);
+    check(2);
+    assert_eq!(
+        h.client.try_remove_approved_asset(&h.admin, &a),
+        Err(Ok(Error::NotFound))
+    );
+    check(2);
+
+    h.client.add_approved_asset(&h.admin, &a);
+    h.client.remove_approved_asset(&h.admin, &h.asset);
+    h.client.remove_approved_asset(&h.admin, &b);
+    check(1);
+    assert!(h.client.is_approved_asset(&a));
+}
+
 #[test]
 fn whitelist_changes_are_idempotency_checked() {
     let h = setup("vault", 0);
