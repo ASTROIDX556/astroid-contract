@@ -888,6 +888,20 @@ impl Error {
     #[allow(non_upper_case_globals)]
     pub const BudgetWindowExpired: Error = Error::BudgetExpired;
 
+    /// BUDGET_ROLLOVER_NOT_ALLOWED (Issue #644): named constant for enabling
+    /// rollover on a budget whose period never recurs, so there is no next
+    /// window to roll into. A named alias of [`Error::InvalidRolloverPeriod`]
+    /// (99); no new discriminant is minted and no wire code changes.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetRolloverNotAllowed: Error = Error::InvalidRolloverPeriod;
+
+    /// BUDGET_RESET_BOUNDS_EXCEEDED (Issue #644): named constant for a reset
+    /// attempted outside the budget's permitted time window (`now >=
+    /// expires_at`). A named alias of [`Error::BudgetExpired`] (44); no new
+    /// discriminant is minted and no wire code changes.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetResetBoundsExceeded: Error = Error::BudgetExpired;
+
     /// BUDGET_WINDOW_NOT_STARTED (Issue #776): the budget contract's
     /// deterministic name for a spend attempted before the scheduled window
     /// has begun (`now < start_at`). A named alias of [`Error::BudgetNotActive`]

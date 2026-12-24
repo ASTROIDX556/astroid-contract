@@ -6122,6 +6122,36 @@ fn period_rollover_validation_handles_multi_period_skipping_scenarios_682() {
     );
 }
 
+#[test]
+fn issue_644_named_rollover_and_reset_errors_are_what_the_budget_returns() {
+    let h = setup();
+
+    // Rollover cannot be enabled on a budget that never recurs.
+    allocate(&h, "oneshot", 1_000, Period::None, false);
+    assert_eq!(
+        h.client
+            .try_set_rollover_config(&h.owner, &id(&h.env, "oneshot"), &true, &5_000, &0),
+        Err(Ok(Error::BudgetRolloverNotAllowed))
+    );
+    assert_eq!(Error::BudgetRolloverNotAllowed.code(), 99);
+
+    // A reset outside the budget's time window is rejected.
+    h.client.allocate(
+        &h.owner,
+        &id(&h.env, "windowed"),
+        &1_000,
+        &Period::None,
+        &false,
+        &10_000,
+    );
+    h.env.ledger().set_timestamp(20_000);
+    assert_eq!(
+        h.client.try_reset(&h.owner, &id(&h.env, "windowed")),
+        Err(Ok(Error::BudgetResetBoundsExceeded))
+    );
+    assert_eq!(Error::BudgetResetBoundsExceeded.code(), 44);
+}
+
 // --- Issue #647: deterministic consumption-limit boundaries ---
 
 #[test]
