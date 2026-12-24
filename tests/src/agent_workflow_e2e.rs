@@ -326,7 +326,7 @@ fn constrained_spending_is_refused_without_moving_value() {
     let res = h
         .treasury
         .try_withdraw(&h.admin, &h.asset, &h.recipient, &(BUDGET_LIMIT + 1));
-    assert_eq!(res, Err(Ok(Error::BUDGET_LIMIT_EXCEEDED)));
+    assert_eq!(res, Err(Ok(Error::BUDGET_TOTAL_EXCEEDED)));
 
     // 4. An unauthorized caller is stopped before any gate or transfer.
     let res = h

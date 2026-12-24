@@ -11,7 +11,7 @@ Budget contract — time-windowed spending limits with rollover, deficit carryfo
 - `allocate_with_rollover(..., rollover_bps, max_rollover_cap)` — create a budget with explicit rollover percentage and cap.
 - `set_recurrence(budget_id, period, period_seconds, rollover_enabled, rollover_cap, rollover_max_bps)` — configure or change the recurring window and rollover policy.
 - `set_rollover_config(budget_id, rollover_enabled, rollover_bps, max_rollover_cap)` — adjust rollover accounting mid-cycle.
-- `consume(owner, budget_id, amount)` — debit the budget; reverts with `BudgetExceeded` when the effective ceiling (limit + rollover_credit − deficit) is breached.
+- `consume(owner, budget_id, amount)` — debit the budget; reverts with `BudgetDailyLimitExceeded` (recurring window) or `BudgetTotalExceeded` (one-shot envelope) when the effective ceiling (limit + rollover_credit − deficit) is breached.
 - `check_and_record_spend(owner, budget_id, token, amount)` — atomic per-asset spend against a registered token allowance (Issue #294).
 - `check_and_record_batch_spend(owner, budget_id, spends[])` — validate and record multi-token spends atomically; duplicate tokens rejected.
 - `release(owner, budget_id, amount)` — credit amount back (refund/cancel); cannot exceed spent.
@@ -106,18 +106,21 @@ All errors use the shared [`Error`] enum from `astroid-shared` (re-exported as `
 | Spend/release/transfer amount ≤ 0 | `InvalidAmount` (12) |
 | Negative limit or rollover cap | `InvalidAmount` (12) |
 | Limit below spent, expiry passed, malformed period | `InvalidInput` (4) |
-| Spend exceeds effective ceiling | `BudgetExceeded` (40) |
+| Spend exceeds a recurring window's limit | `BudgetDailyLimitExceeded` (97) |
+| Spend exhausts a one-shot (non-recurring) envelope | `BudgetTotalExceeded` (98) |
+| Reallocation beyond a budget's unspent total | `BudgetTotalExceeded` (98) |
+| Spend exceeds effective ceiling (generic code) | `BudgetExceeded` (40) |
 | Checked arithmetic overflow | `Overflow` (11) |
 | Caller not budget owner | `Unauthorized` (3) |
 | Budget frozen | `BudgetFrozen` (41) |
 | Budget archived | `BudgetArchived` (42) |
 | Budget expired (time) | `BudgetExpired` (44) |
-| Budget not yet active (scheduled) | `BudgetNotActive` (45) — `BudgetError` only |
+| Budget not yet active (scheduled) | `BudgetNotActive` (45) |
 | Token not registered for per-asset spend | `AssetNotAuthorized` (43) |
 | Duplicate token in batch spend | `InvalidInput` (4) |
 | Window record cannot be rolled over deterministically (unrepresentable window end, negative counter) | `InvalidTimeWindow` (46) |
 
-Budget-specific codes (`BudgetError`) mirror the shared codes where applicable. `BudgetNotActive` (45) is unique to `BudgetError`; it folds to `BudgetExpired` when converted to the shared `Error`.
+Budget-specific codes (`BudgetError`) mirror the shared codes exactly. `BudgetNotActive` (45), `BudgetDailyLimitExceeded` (97) and `BudgetTotalExceeded` (98) exist in both tables with the same number and wire name, so converting between them never loses the granular meaning.
 
 ## Events
 
@@ -139,7 +142,7 @@ Budget-specific codes (`BudgetError`) mirror the shared codes where applicable. 
 
 ```text
 Treasury.withdraw ──► BudgetClient.consume(caller, budget_id, amount)
-                     ──► returns remaining or BudgetExceeded
+                     ──► returns remaining or BudgetDailyLimitExceeded / BudgetTotalExceeded
 ```
 
 The Treasury contract calls `BudgetClient::consume` before moving tokens. The budget debits atomically; if the spend would breach the ceiling the call reverts and no tokens move.
@@ -150,7 +153,7 @@ The Treasury contract calls `BudgetClient::consume` before moving tokens. The bu
 - **Half-open windows**: `[window_start, window_start + duration)`. The boundary timestamp belongs to the *next* period.
 - **Rollover does not compound across gaps**: Idle periods contribute one base limit each; the prior window's remainder carries once. The effective cap prevents runaway accrual.
 - **Deficit repayment**: On transition, `deficit_amount` is subtracted from the next period's effective capacity. The budget must "earn back" the overspend.
-- **Scheduled activation**: `allocate_scheduled` with `start_at > now` blocks all spends until the ledger reaches that timestamp (`BudgetNotActive`).
+- **Scheduled activation**: `allocate_scheduled` with `start_at > now` blocks all spends until the ledger reaches that timestamp (`BudgetNotActive` (45), mirrored in the shared `Error` table).
 - **Checked arithmetic everywhere**: All value math uses shared helpers that return `Error::Overflow` instead of panicking.
 - **Per-asset atomicity**: `check_and_record_batch_spend` validates the full batch before writing any leg, so a partial failure leaves all allowances untouched.
 
